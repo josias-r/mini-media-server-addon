@@ -1,8 +1,8 @@
-use crate::cinemeta::get_or_fetch_cinemeta_title;
+use crate::cinemeta::resolve_media_metadata;
 use crate::config::AppState;
-use crate::domain::matcher::is_extra_or_sample_relative_to;
+use crate::domain::matcher::{is_extra_or_sample_relative_to, match_movie_release};
 use crate::domain::parser::{
-    is_definitely_not_full_season, is_definitely_wrong_episode, is_video_file,
+    is_definitely_not_full_season, is_definitely_wrong_episode, is_video_file, parse_release_year,
 };
 use crate::domain::{base_imdb_id, match_best_qbit_file};
 use crate::jackett::{JackettResult, TorznabParams, fetch_jackett_results};
@@ -14,9 +14,17 @@ use std::sync::Arc;
 
 pub type FilterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct MovieMatchContext {
+    pub title: String,
+    pub year: Option<u32>,
+    pub imdb_id: String,
+}
+
 pub struct StreamItem {
     pub stream: Stream,
     pub category: u8,
+    pub match_rank: u8,
     pub seeders: u32,
 }
 
@@ -24,7 +32,8 @@ pub async fn fetch_and_dedup_jackett_results(
     state: &AppState,
     fetch_plans: &[TorznabParams],
     filter_fn: &Option<FilterFn>,
-) -> Vec<JackettResult> {
+    movie_ctx: Option<&MovieMatchContext>,
+) -> Vec<(JackettResult, u8)> {
     let plan_results = join_all(
         fetch_plans
             .iter()
@@ -45,20 +54,58 @@ pub async fn fetch_and_dedup_jackett_results(
             if seen.contains(&key) {
                 continue;
             }
-            let include = match (plan, filter_fn) {
-                (TorznabParams::SeriesSeasonImdb { season, .. }, _)
-                | (TorznabParams::SeriesSeasonText { season, .. }, _) => {
-                    !is_definitely_not_full_season(&r.title, *season)
-                }
-                (_, Some(f)) => !f(&r.title),
-                _ => true,
+            let rank_opt = if let Some(ctx) = movie_ctx {
+                match_movie_release(
+                    &r.title,
+                    r.imdb_id.as_deref(),
+                    &r.categories,
+                    r.year,
+                    &ctx.title,
+                    ctx.year,
+                    &ctx.imdb_id,
+                )
+                .map(|rank| rank as u8)
+            } else {
+                let include = match (plan, filter_fn) {
+                    (TorznabParams::SeriesSeason { season, .. }, _) => {
+                        !is_definitely_not_full_season(&r.title, *season)
+                    }
+                    (_, Some(f)) => !f(&r.title),
+                    _ => true,
+                };
+                include.then_some(0)
             };
-            if include {
+
+            if let Some(rank) = rank_opt {
                 seen.insert(key);
-                results.push(r);
+                results.push((r, rank));
             }
         }
     }
+    results
+}
+
+async fn fetch_matched_jackett_results(
+    state: &AppState,
+    fetch_plans: &[TorznabParams],
+    filter_fn: &Option<FilterFn>,
+    movie_ctx: Option<&MovieMatchContext>,
+) -> Vec<(JackettResult, u8)> {
+    let results = fetch_and_dedup_jackett_results(state, fetch_plans, filter_fn, movie_ctx).await;
+
+    if results.is_empty()
+        && let Some(ctx) = movie_ctx
+        && fetch_plans
+            .iter()
+            .any(|p| matches!(p, TorznabParams::Movie { year: Some(_), .. }))
+    {
+        let fallback_plans = vec![TorznabParams::Movie {
+            query: ctx.title.clone(),
+            year: None,
+        }];
+        return fetch_and_dedup_jackett_results(state, &fallback_plans, filter_fn, movie_ctx).await;
+    }
+
     results
 }
 
@@ -66,24 +113,30 @@ async fn resolve_media_query(
     state: &AppState,
     stremio_id: &str,
     is_series: bool,
-) -> (u32, u32, Option<String>, String) {
+) -> (u32, u32, Option<String>, Option<u32>, String) {
     if is_series {
         let mut parts = stremio_id.split(':');
         let series_id = parts.next().unwrap_or(stremio_id);
         let season: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
         let episode: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
-        let title =
-            get_or_fetch_cinemeta_title(&state.http_client, &state.db, "series", series_id).await;
+        let meta = resolve_media_metadata(&state.http_client, &state.db, "series", series_id).await;
+        let title = meta.as_ref().map(|m| m.name.clone());
+        let release_year = meta
+            .as_ref()
+            .and_then(|m| parse_release_year(m.release_info.as_deref()));
         let expected_title = title
             .as_ref()
             .map(|t| format!("{} S{:02}E{:02}", t, season, episode))
             .unwrap_or_else(|| stremio_id.to_string());
-        (season, episode, title, expected_title)
+        (season, episode, title, release_year, expected_title)
     } else {
-        let title =
-            get_or_fetch_cinemeta_title(&state.http_client, &state.db, "movie", stremio_id).await;
+        let meta = resolve_media_metadata(&state.http_client, &state.db, "movie", stremio_id).await;
+        let title = meta.as_ref().map(|m| m.name.clone());
+        let release_year = meta
+            .as_ref()
+            .and_then(|m| parse_release_year(m.release_info.as_deref()));
         let expected_title = title.clone().unwrap_or_else(|| stremio_id.to_string());
-        (1, 1, title, expected_title)
+        (1, 1, title, release_year, expected_title)
     }
 }
 
@@ -94,33 +147,34 @@ pub async fn build_media_streams(
     stremio_id: &str,
     is_series: bool,
 ) -> StreamResponse {
-    let (season, episode, title, expected_title) =
+    let (season, episode, title, release_year, expected_title) =
         resolve_media_query(state, stremio_id, is_series).await;
     let base_id = base_imdb_id(stremio_id).to_string();
-    let use_text = state.config.jackett_search_type == "text";
 
-    let fetch_plans = match (is_series, use_text, title) {
-        (true, true, Some(query)) => vec![
-            TorznabParams::SeriesText {
+    let movie_ctx = (!is_series)
+        .then(|| {
+            title.as_ref().map(|t| MovieMatchContext {
+                title: t.clone(),
+                year: release_year,
+                imdb_id: base_id,
+            })
+        })
+        .flatten();
+
+    let fetch_plans = match (is_series, title) {
+        (true, Some(query)) => vec![
+            TorznabParams::SeriesEpisode {
                 query: query.clone(),
                 season,
                 episode,
             },
-            TorznabParams::SeriesSeasonText { query, season },
+            TorznabParams::SeriesSeason { query, season },
         ],
-        (true, _, _) => vec![
-            TorznabParams::SeriesImdb {
-                imdb_id: base_id.clone(),
-                season,
-                episode,
-            },
-            TorznabParams::SeriesSeasonImdb {
-                imdb_id: base_id,
-                season,
-            },
-        ],
-        (false, true, Some(query)) => vec![TorznabParams::MovieText { query }],
-        (false, _, _) => vec![TorznabParams::MovieImdb { imdb_id: base_id }],
+        (false, Some(query)) => vec![TorznabParams::Movie {
+            query,
+            year: release_year,
+        }],
+        (_, None) => vec![],
     };
 
     let filter_fn: Option<FilterFn> = is_series
@@ -135,6 +189,7 @@ pub async fn build_media_streams(
         episode,
         fetch_plans,
         filter_fn,
+        movie_ctx,
         &expected_title,
     )
     .await
@@ -150,12 +205,13 @@ pub async fn build_stream_response(
     episode: u32,
     fetch_plans: Vec<TorznabParams>,
     filter_fn: Option<FilterFn>,
+    movie_ctx: Option<MovieMatchContext>,
     expected_title: &str,
 ) -> StreamResponse {
     let mut stream_items = Vec::new();
     let base_id = base_imdb_id(stremio_id);
     let (results, tagged_torrents) = tokio::join!(
-        fetch_and_dedup_jackett_results(state, &fetch_plans, &filter_fn),
+        fetch_matched_jackett_results(state, &fetch_plans, &filter_fn, movie_ctx.as_ref()),
         state.qbit.get_torrents_by_tag(base_id),
     );
     let downloaded_hashes: HashSet<String> = tagged_torrents
@@ -230,12 +286,13 @@ pub async fn build_stream_response(
             stream_items.push(StreamItem {
                 stream: Stream::from_url(name_str.to_string(), title_str, url),
                 category: if is_best { 1 } else { 2 },
+                match_rank: 0,
                 seeders: 0,
             });
         }
     }
 
-    for r in results {
+    for (r, match_rank) in results {
         let Some(magnet_or_url) = r.magnet_uri.clone().or_else(|| r.link.clone()) else {
             continue;
         };
@@ -272,6 +329,7 @@ pub async fn build_stream_response(
                 url,
             ),
             category: 3,
+            match_rank,
             seeders: r.seeders,
         });
     }
@@ -279,6 +337,7 @@ pub async fn build_stream_response(
     stream_items.sort_by(|a, b| {
         a.category
             .cmp(&b.category)
+            .then_with(|| a.match_rank.cmp(&b.match_rank))
             .then_with(|| b.seeders.cmp(&a.seeders))
     });
 
@@ -289,7 +348,7 @@ pub async fn build_stream_response(
 
 pub async fn get_series_params(state: &AppState, stremio_id: &str) -> (bool, u32, u32, String) {
     let is_series = stremio_id.contains(':');
-    let (season, episode, _, expected_title) =
+    let (season, episode, _, _, expected_title) =
         resolve_media_query(state, stremio_id, is_series).await;
     (is_series, season, episode, expected_title)
 }
@@ -418,7 +477,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: base_url.clone(),
             jackett_api_key: "key".to_string(),
-            jackett_search_type: "imdb".to_string(),
             qbittorrent_url: base_url,
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),
@@ -438,13 +496,13 @@ mod tests {
         };
 
         let plans = vec![
-            TorznabParams::SeriesImdb {
-                imdb_id: "tt0903747".to_string(),
+            TorznabParams::SeriesEpisode {
+                query: "Show".to_string(),
                 season: 1,
                 episode: 2,
             },
-            TorznabParams::SeriesSeasonImdb {
-                imdb_id: "tt0903747".to_string(),
+            TorznabParams::SeriesSeason {
+                query: "Show".to_string(),
                 season: 1,
             },
         ];
@@ -456,6 +514,7 @@ mod tests {
             1,
             2,
             plans,
+            None,
             None,
             "Show S01E02",
         )
@@ -560,7 +619,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: base_url.clone(),
             jackett_api_key: "key".to_string(),
-            jackett_search_type: "imdb".to_string(),
             qbittorrent_url: base_url,
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),
@@ -589,6 +647,7 @@ mod tests {
             2,
             vec![],
             Some(filter_fn),
+            None,
             "Show S01E02",
         )
         .await;
@@ -607,6 +666,300 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("Show.S01E02.720p.mkv")
+        );
+    }
+
+    #[tokio::test]
+    async fn movie_search_scopes_query_filters_junk_and_ranks_by_match_tier() {
+        use crate::db::MediaMetadata;
+        use std::sync::Mutex;
+
+        let seen_queries: Arc<Mutex<Vec<HashMap<String, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v2.0/indexers/all/results/torznab/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        seen_clone.lock().unwrap().push(params);
+                        r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                            <item>
+                                <title>Landman.S01E01.1080p.WEB-DL</title>
+                                <size>2000000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerJunk</jackettindexer>
+                                <torznab:attr name="seeders" value="9000"/>
+                                <torznab:attr name="infohash" value="1111111111111111111111111111111111111111"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:1111111111111111111111111111111111111111"/>
+                            </item>
+                            <item>
+                                <title>Borderlands.2024.1080p.WEB-DL</title>
+                                <size>2000000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerJunk</jackettindexer>
+                                <torznab:attr name="seeders" value="5000"/>
+                                <torznab:attr name="infohash" value="2222222222222222222222222222222222222222"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:2222222222222222222222222222222222222222"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.2016.Original.Motion.Picture.Soundtrack.FLAC</title>
+                                <size>400000000</size>
+                                <category>2000</category>
+                                <jackettindexer>TrackerAudio</jackettindexer>
+                                <torznab:attr name="seeders" value="3000"/>
+                                <torznab:attr name="infohash" value="3333333333333333333333333333333333333333"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:3333333333333333333333333333333333333333"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.2010.S01E01.1080p</title>
+                                <size>1000000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerTV</jackettindexer>
+                                <torznab:attr name="seeders" value="2500"/>
+                                <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:4444444444444444444444444444444444444444"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.2016.1080p.BluRay</title>
+                                <size>2000000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerWrongImdb</jackettindexer>
+                                <torznab:attr name="imdbid" value="tt9999999"/>
+                                <torznab:attr name="seeders" value="2000"/>
+                                <torznab:attr name="infohash" value="5555555555555555555555555555555555555555"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:5555555555555555555555555555555555555555"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.1080p.BluRay.x264</title>
+                                <size>1800000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerTitleOnly</jackettindexer>
+                                <torznab:attr name="seeders" value="800"/>
+                                <torznab:attr name="infohash" value="6666666666666666666666666666666666666666"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:6666666666666666666666666666666666666666"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.2017.1080p.BluRay.x264</title>
+                                <size>1900000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerCloseYear</jackettindexer>
+                                <torznab:attr name="seeders" value="600"/>
+                                <torznab:attr name="infohash" value="7777777777777777777777777777777777777777"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:7777777777777777777777777777777777777777"/>
+                            </item>
+                            <item>
+                                <title>La.La.Land.2016.1080p.BluRay.x264-SPARKS</title>
+                                <size>8500000000</size>
+                                <category>2040</category>
+                                <jackettindexer>TrackerExact</jackettindexer>
+                                <torznab:attr name="seeders" value="50"/>
+                                <torznab:attr name="infohash" value="8888888888888888888888888888888888888888"/>
+                                <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:8888888888888888888888888888888888888888"/>
+                            </item>
+                        </channel></rss>"#
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/auth/login",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::SET_COOKIE, "SID=mock-sid; Path=/")],
+                        "Ok.",
+                    )
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+
+        let config = Config {
+            port: 3000,
+            public_url: "http://localhost:3000".to_string(),
+            jackett_url: base_url.clone(),
+            jackett_api_key: "key".to_string(),
+            qbittorrent_url: base_url,
+            qbittorrent_username: "admin".to_string(),
+            qbittorrent_password: "admin".to_string(),
+            download_path: "/tmp".to_string(),
+            retention_days: 0,
+        };
+        let db = Arc::new(DbClient::new(":memory:"));
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt3783958".to_string(),
+            media_type: "movie".to_string(),
+            name: "La La Land".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2016".to_string()),
+            imdb_rating: Some("8.0".to_string()),
+        })
+        .unwrap();
+
+        let state = AppState {
+            config: Arc::new(config.clone()),
+            qbit: Arc::new(QbitClient::new(config)),
+            http_client: reqwest::Client::new(),
+            db,
+            admin_session_token: "tok".to_string(),
+            triggered_torrents: Arc::new(RwLock::new(HashSet::new())),
+            resolved_trigger_hashes: Arc::new(RwLock::new(HashMap::new())),
+            placeholder_bank: None,
+            live_sessions: Arc::new(LiveSessionStore::default()),
+        };
+
+        let resp = build_media_streams(&state, "userkey", "tt3783958", false).await;
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].get("t").map(String::as_str), Some("search"));
+        assert_eq!(queries[0].get("cat").map(String::as_str), Some("2000"));
+        assert_eq!(
+            queries[0].get("q").map(String::as_str),
+            Some("La La Land 2016")
+        );
+
+        assert_eq!(resp.streams.len(), 3);
+        // Ranked by Exact (50 seeders) -> CloseYear (600 seeders) -> TitleOnly (800 seeders)
+        assert_eq!(resp.streams[0].name.as_deref(), Some("Qbit - TrackerExact"));
+        assert_eq!(
+            resp.streams[1].name.as_deref(),
+            Some("Qbit - TrackerCloseYear")
+        );
+        assert_eq!(
+            resp.streams[2].name.as_deref(),
+            Some("Qbit - TrackerTitleOnly")
+        );
+    }
+
+    #[tokio::test]
+    async fn movie_search_falls_back_to_title_only_when_year_query_returns_no_matches() {
+        use crate::db::MediaMetadata;
+        use std::sync::Mutex;
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v2.0/indexers/all/results/torznab/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        let q = params.get("q").cloned().unwrap_or_default();
+                        seen_clone.lock().unwrap().push(q.clone());
+                        if q.contains("2016") {
+                            "<rss><channel></channel></rss>".to_string()
+                        } else {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>Borderlands.2024.1080p.WEB-DL</title>
+                                    <size>2000000000</size>
+                                    <category>2040</category>
+                                    <jackettindexer>TrackerJunk</jackettindexer>
+                                    <torznab:attr name="seeders" value="999"/>
+                                    <torznab:attr name="infohash" value="1111111111111111111111111111111111111111"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:1111111111111111111111111111111111111111"/>
+                                </item>
+                                <item>
+                                    <title>La.La.Land.1080p.BluRay.x264</title>
+                                    <size>2000000000</size>
+                                    <category>2040</category>
+                                    <jackettindexer>TrackerFallback</jackettindexer>
+                                    <torznab:attr name="seeders" value="40"/>
+                                    <torznab:attr name="infohash" value="2222222222222222222222222222222222222222"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:2222222222222222222222222222222222222222"/>
+                                </item>
+                            </channel></rss>"#.to_string()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/auth/login",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::SET_COOKIE, "SID=mock-sid; Path=/")],
+                        "Ok.",
+                    )
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+
+        let config = Config {
+            port: 3000,
+            public_url: "http://localhost:3000".to_string(),
+            jackett_url: base_url.clone(),
+            jackett_api_key: "key".to_string(),
+            qbittorrent_url: base_url,
+            qbittorrent_username: "admin".to_string(),
+            qbittorrent_password: "admin".to_string(),
+            download_path: "/tmp".to_string(),
+            retention_days: 0,
+        };
+        let db = Arc::new(DbClient::new(":memory:"));
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt3783958".to_string(),
+            media_type: "movie".to_string(),
+            name: "La La Land".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2016".to_string()),
+            imdb_rating: None,
+        })
+        .unwrap();
+
+        let state = AppState {
+            config: Arc::new(config.clone()),
+            qbit: Arc::new(QbitClient::new(config)),
+            http_client: reqwest::Client::new(),
+            db,
+            admin_session_token: "tok".to_string(),
+            triggered_torrents: Arc::new(RwLock::new(HashSet::new())),
+            resolved_trigger_hashes: Arc::new(RwLock::new(HashMap::new())),
+            placeholder_bank: None,
+            live_sessions: Arc::new(LiveSessionStore::default()),
+        };
+
+        let resp = build_media_streams(&state, "userkey", "tt3783958", false).await;
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(
+            *queries,
+            vec!["La La Land 2016".to_string(), "La La Land".to_string()]
+        );
+
+        assert_eq!(resp.streams.len(), 1);
+        assert_eq!(
+            resp.streams[0].name.as_deref(),
+            Some("Qbit - TrackerFallback")
         );
     }
 }

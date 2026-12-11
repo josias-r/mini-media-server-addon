@@ -16,7 +16,6 @@ pub struct Config {
     pub public_url: String,
     pub jackett_url: String,
     pub jackett_api_key: String,
-    pub jackett_search_type: String, // "imdb" or "text"
     pub qbittorrent_url: String,
     pub qbittorrent_username: String,
     pub qbittorrent_password: String,
@@ -37,7 +36,6 @@ impl Config {
             public_url: get_req_env("PUBLIC_URL"),
             jackett_url: get_req_env("JACKETT_URL"),
             jackett_api_key: get_req_env("JACKETT_API_KEY"),
-            jackett_search_type: get_req_env("JACKETT_SEARCH_TYPE"),
             qbittorrent_url: get_req_env("QBITTORRENT_URL"),
             qbittorrent_username: get_req_env("QBITTORRENT_USERNAME"),
             qbittorrent_password: get_req_env("QBITTORRENT_PASSWORD"),
@@ -229,7 +227,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: "http://localhost:9117".to_string(),
             jackett_api_key: "k".to_string(),
-            jackett_search_type: "text".to_string(),
             qbittorrent_url: "http://localhost:8080".to_string(),
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),

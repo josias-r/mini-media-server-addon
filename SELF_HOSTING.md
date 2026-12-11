@@ -33,7 +33,6 @@ Here is a list of important environment variables you can configure (either via 
 - `PUBLIC_URL`: The publicly accessible URL where this addon is hosted.
 - `JACKETT_URL`: URL to your Jackett instance (usually docker container url, e.g., `http://jackett:9117`).
 - `JACKETT_API_KEY`: API Key for Jackett.
-- `JACKETT_SEARCH_TYPE`: Either `text` or `imdb`. `text` is more flexible but less accurate.
 - `QBITTORRENT_URL`: URL to your qBittorrent instance (usually docker container url, e.g., `http://qbittorrent:8080`).
 - `QBITTORRENT_USERNAME`: Username for qBittorrent WebUI.
 - `QBITTORRENT_PASSWORD`: Password for qBittorrent WebUI.

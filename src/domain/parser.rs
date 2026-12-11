@@ -352,6 +352,350 @@ pub fn looks_like_series_name(title: &str) -> bool {
         })
 }
 
+pub(crate) fn fold_latin_char(c: char) -> Option<&'static str> {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => Some("a"),
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => Some("A"),
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some("e"),
+        'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => Some("E"),
+        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some("i"),
+        'Í' | 'Ì' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => Some("I"),
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => Some("o"),
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => Some("O"),
+        'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some("u"),
+        'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => Some("U"),
+        'ñ' | 'ń' | 'ņ' | 'ň' => Some("n"),
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => Some("N"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some("c"),
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some("C"),
+        'ý' | 'ÿ' | 'ŷ' => Some("y"),
+        'Ý' | 'Ÿ' | 'Ŷ' => Some("Y"),
+        'ś' | 'ŝ' | 'ş' | 'š' => Some("s"),
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => Some("S"),
+        'ź' | 'ż' | 'ž' => Some("z"),
+        'Ź' | 'Ż' | 'Ž' => Some("Z"),
+        'ř' | 'ŕ' | 'ŗ' => Some("r"),
+        'Ř' | 'Ŕ' | 'Ŗ' => Some("R"),
+        'ť' | 'ţ' | 'ŧ' => Some("t"),
+        'Ť' | 'Ţ' | 'Ŧ' => Some("T"),
+        'ď' | 'đ' => Some("d"),
+        'Ď' | 'Đ' => Some("D"),
+        'ğ' | 'ĝ' | 'ġ' | 'ģ' => Some("g"),
+        'Ğ' | 'Ĝ' | 'Ġ' | 'Ģ' => Some("G"),
+        'ł' => Some("l"),
+        'Ł' => Some("L"),
+        'ð' => Some("d"),
+        'Ð' => Some("D"),
+        'þ' => Some("th"),
+        'Þ' => Some("Th"),
+        'ß' => Some("ss"),
+        'æ' => Some("ae"),
+        'Æ' => Some("AE"),
+        'œ' => Some("oe"),
+        'Œ' => Some("OE"),
+        _ => None,
+    }
+}
+
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}')
+}
+
+/// Sanitizes a media title for tracker text search: folds common Latin accents, drops
+/// apostrophes without introducing spaces, turns punctuation into spaces, and collapses whitespace.
+pub fn sanitize_search_query(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut prev_space = true;
+
+    for c in title.chars() {
+        if is_combining_diacritic(c) || matches!(c, '\'' | '’' | '‘' | '`') {
+            continue;
+        }
+        if let Some(folded) = fold_latin_char(c) {
+            out.push_str(folded);
+            prev_space = false;
+        } else if c.is_alphanumeric() {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Extracts the first 4-digit release year (`1888..=2100`) from Cinemeta `releaseInfo`.
+pub fn parse_release_year(release_info: Option<&str>) -> Option<u32> {
+    let raw = release_info?.trim();
+    raw.split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| tok.len() == 4)
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .find(|&y| (1888..=2100).contains(&y))
+}
+
+/// Normalizes an IMDb ID (e.g. `"tt0133093"`, `"133093"`, `"TT3783958"`) to canonical `tt{:07}` form.
+pub fn normalize_imdb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let digits = if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("tt") {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u64 = digits.parse().ok()?;
+    (num > 0).then(|| format!("tt{:07}", num))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMovieRelease {
+    pub title: String,
+    pub year: Option<u32>,
+}
+
+/// Folds Latin diacritics, turns `&` into `"and"`, and concatenates lowercase alphanumeric chars
+/// (matching Radarr's `CleanMovieTitle` approach).
+pub fn clean_movie_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for c in title.chars() {
+        if is_combining_diacritic(c) {
+            continue;
+        }
+        if c == '&' {
+            out.push_str("and");
+        } else if let Some(folded) = fold_latin_char(c) {
+            for fc in folded.chars() {
+                if fc.is_alphanumeric() {
+                    out.extend(fc.to_lowercase());
+                }
+            }
+        } else if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+fn strip_leading_brackets(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(close_idx) = rest.find(']')
+        {
+            let after = rest[close_idx + 1..].trim_start_matches(['.', '_', '-', ' ', '\t']);
+            if !after.is_empty() {
+                s = after;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn split_tokens_with_offsets(s: &str, split_hyphen: bool) -> Vec<(usize, usize, &str)> {
+    let mut tokens = Vec::new();
+    let mut tok_start: Option<usize> = None;
+
+    for (idx, ch) in s.char_indices() {
+        let is_sep = matches!(ch, '.' | '_' | ' ' | '\t' | '(' | ')' | '[' | ']' | '/')
+            || (split_hyphen && ch == '-');
+
+        if is_sep {
+            if let Some(start) = tok_start.take() {
+                tokens.push((start, idx, &s[start..idx]));
+            }
+        } else if tok_start.is_none() {
+            tok_start = Some(idx);
+        }
+    }
+    if let Some(start) = tok_start {
+        tokens.push((start, s.len(), &s[start..]));
+    }
+    tokens
+}
+
+fn is_movie_tech_tag(lower: &str) -> bool {
+    matches!(
+        lower,
+        "2160p"
+            | "1080p"
+            | "720p"
+            | "480p"
+            | "576p"
+            | "4k"
+            | "uhd"
+            | "bluray"
+            | "blu-ray"
+            | "bdrip"
+            | "brrip"
+            | "remux"
+            | "web-dl"
+            | "webdl"
+            | "webrip"
+            | "hdtv"
+            | "dvdrip"
+            | "hdrip"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "hevc"
+            | "av1"
+            | "xvid"
+            | "divx"
+            | "cam"
+            | "hdcam"
+            | "telesync"
+            | "hdts"
+    )
+}
+
+/// Extracts the movie title and optional release year from a torrent release name.
+pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
+    let stripped = strip_video_extension(strip_leading_brackets(raw.trim()));
+
+    let mut tech_pos = stripped.len();
+    'outer: for (start, _end, tok) in split_tokens_with_offsets(stripped, false) {
+        if start == 0 {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if lower == "blu-ray"
+            || lower == "web-dl"
+            || lower.starts_with("blu-ray-")
+            || lower.starts_with("web-dl-")
+        {
+            tech_pos = start;
+            break;
+        }
+        for (sub_start, _sub_end, sub_tok) in split_tokens_with_offsets(tok, true) {
+            let abs_start = start + sub_start;
+            if abs_start > 0 && is_movie_tech_tag(&sub_tok.to_ascii_lowercase()) {
+                tech_pos = abs_start;
+                break 'outer;
+            }
+        }
+    }
+
+    let prefix = &stripped[..tech_pos];
+    let last_year = split_tokens_with_offsets(prefix, true)
+        .into_iter()
+        .filter(|&(start, _, tok)| start > 0 && tok.len() == 4)
+        .filter_map(|(start, _, tok)| {
+            tok.parse::<u32>()
+                .ok()
+                .filter(|&y| (1888..=2035).contains(&y))
+                .map(|y| (start, y))
+        })
+        .next_back();
+
+    let trim_chars: [char; 6] = ['(', '[', '-', '.', '_', ' '];
+    if let Some((year_start, year)) = last_year {
+        let title = prefix[..year_start]
+            .trim_end_matches(|c: char| trim_chars.contains(&c) || c == '\t')
+            .to_string();
+        return ParsedMovieRelease {
+            title,
+            year: Some(year),
+        };
+    }
+
+    let mut title_slice = prefix;
+    if let Some(bracket_idx) = prefix.find(['[', '(']) {
+        let before =
+            prefix[..bracket_idx].trim_end_matches(|c: char| trim_chars.contains(&c) || c == '\t');
+        if !before.is_empty() {
+            title_slice = before;
+        }
+    }
+    let title = title_slice
+        .trim_end_matches(|c: char| trim_chars.contains(&c) || c == '\t')
+        .to_string();
+
+    ParsedMovieRelease { title, year: None }
+}
+
+static EXPLICIT_SEASON_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^A-Z0-9])SEASON[.\s_-]+\d{1,2}(?:[^A-Z0-9]|$)").unwrap());
+static EXPLICIT_SXX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s._\-\(\[])S(0[1-9]|[1-9]\d)(?:(?:-?S?)\d{2})?(?:$|[\s._\-\)\]])").unwrap()
+});
+
+/// Returns true only when a release name contains unambiguous TV series/episode markers,
+/// avoiding false positives on movie titles such as `Ocean's 11` or `WALL·E`.
+pub fn is_unambiguous_series_release(title: &str) -> bool {
+    let upper = title.to_uppercase();
+    SXX_EXX_RE.is_match(&upper)
+        || EXPLICIT_SEASON_WORD_RE.is_match(&upper)
+        || EXPLICIT_SXX_RE.is_match(&upper)
+        || AX_B_RE.captures_iter(&upper).any(|caps| {
+            caps.get(1)
+                .and_then(|m| m.as_str().parse::<u32>().ok())
+                .is_some_and(|s| s < 30)
+        })
+}
+
+/// Returns true for non-video releases (soundtracks/OST, audio-only FLAC/MP3, ebooks, XXX)
+/// unless the matched token is part of `expected_title`.
+pub fn is_non_video_release(release_title: &str, expected_title: &str) -> bool {
+    let tokenize = |s: &str| -> std::collections::HashSet<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+
+    let release_tokens = tokenize(release_title);
+    let expected_tokens = tokenize(expected_title);
+
+    const HARD_NON_VIDEO: [&str; 17] = [
+        "mp3",
+        "epub",
+        "pdf",
+        "mobi",
+        "azw3",
+        "cbz",
+        "cbr",
+        "audiobook",
+        "m4b",
+        "vinyl",
+        "cdrip",
+        "320kbps",
+        "256kbps",
+        "128kbps",
+        "soundtrack",
+        "ost",
+        "xxx",
+    ];
+    if HARD_NON_VIDEO
+        .iter()
+        .any(|&tok| release_tokens.contains(tok) && !expected_tokens.contains(tok))
+    {
+        return true;
+    }
+
+    if release_tokens.contains("flac") && !expected_tokens.contains("flac") {
+        const VIDEO_INDICATORS: [&str; 27] = [
+            "2160p", "1080p", "720p", "480p", "576p", "4k", "uhd", "bluray", "bdrip", "brrip",
+            "remux", "webdl", "webrip", "hdtv", "dvdrip", "hdrip", "x264", "x265", "h264", "h265",
+            "hevc", "av1", "mkv", "mp4", "avi", "xvid", "divx",
+        ];
+        let lower = release_title.to_ascii_lowercase();
+        let has_video_tag = VIDEO_INDICATORS.iter().any(|&v| release_tokens.contains(v))
+            || lower.contains("blu-ray")
+            || lower.contains("web-dl");
+        if !has_video_tag {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +902,136 @@ mod tests {
         );
         assert_eq!(parse_file_episode("Extras/Trailer.mkv"), None);
         assert_eq!(parse_file_episode("Show.S01E01-E08/Bonus.mkv"), None);
+    }
+
+    #[test]
+    fn sanitizes_search_queries_and_parses_metadata_helpers() {
+        assert_eq!(sanitize_search_query("La La Land"), "La La Land");
+        assert_eq!(sanitize_search_query("Ocean's Eleven"), "Oceans Eleven");
+        assert_eq!(sanitize_search_query("Don’t Look Up"), "Dont Look Up");
+        assert_eq!(
+            sanitize_search_query("Spider-Man: No Way Home"),
+            "Spider Man No Way Home"
+        );
+        assert_eq!(sanitize_search_query("WALL·E"), "WALL E");
+        assert_eq!(sanitize_search_query("Amélie"), "Amelie");
+        assert_eq!(sanitize_search_query("Fast & Furious"), "Fast Furious");
+
+        assert_eq!(parse_release_year(Some("2016")), Some(2016));
+        assert_eq!(parse_release_year(Some("2016–2020")), Some(2016));
+        assert_eq!(parse_release_year(Some("2016-12-09")), Some(2016));
+        assert_eq!(parse_release_year(Some("N/A")), None);
+        assert_eq!(parse_release_year(None), None);
+
+        assert_eq!(normalize_imdb_id("tt0133093").as_deref(), Some("tt0133093"));
+        assert_eq!(normalize_imdb_id("133093").as_deref(), Some("tt0133093"));
+        assert_eq!(
+            normalize_imdb_id(" TT3783958 ").as_deref(),
+            Some("tt3783958")
+        );
+        assert_eq!(
+            normalize_imdb_id("tt10872600").as_deref(),
+            Some("tt10872600")
+        );
+        assert_eq!(normalize_imdb_id("0000000"), None);
+        assert_eq!(normalize_imdb_id("tt0"), None);
+        assert_eq!(normalize_imdb_id("ttabc"), None);
+        assert_eq!(normalize_imdb_id(""), None);
+    }
+
+    #[test]
+    fn parses_movie_releases_and_filters_series_or_audio_releases() {
+        assert_eq!(
+            parse_movie_release("La.La.Land.2016.1080p.BluRay.x264-SPARKS.mkv"),
+            ParsedMovieRelease {
+                title: "La.La.Land".to_string(),
+                year: Some(2016),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("[YTS.MX] La La Land (2016) [1080p] [WEBRip]"),
+            ParsedMovieRelease {
+                title: "La La Land".to_string(),
+                year: Some(2016),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("1917.2019.1080p.BluRay.x264"),
+            ParsedMovieRelease {
+                title: "1917".to_string(),
+                year: Some(2019),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("2001.A.Space.Odyssey.1968.2160p.UHD"),
+            ParsedMovieRelease {
+                title: "2001.A.Space.Odyssey".to_string(),
+                year: Some(1968),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Blade.Runner.2049.2017.2160p.BluRay"),
+            ParsedMovieRelease {
+                title: "Blade.Runner.2049".to_string(),
+                year: Some(2017),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Blade.Runner.2049.1080p.WEB-DL"),
+            ParsedMovieRelease {
+                title: "Blade.Runner.2049".to_string(),
+                year: None,
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Cam.2018.1080p.NF.WEB-DL"),
+            ParsedMovieRelease {
+                title: "Cam".to_string(),
+                year: Some(2018),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("La La Land [1080p]"),
+            ParsedMovieRelease {
+                title: "La La Land".to_string(),
+                year: None,
+            }
+        );
+
+        assert_eq!(clean_movie_title("La La Land"), "lalaland");
+        assert_eq!(clean_movie_title("Amélie"), "amelie");
+        assert_eq!(clean_movie_title("WALL·E"), "walle");
+        assert_eq!(clean_movie_title("Fast & Furious"), "fastandfurious");
+
+        assert!(is_unambiguous_series_release("Landman.S01E01.1080p"));
+        assert!(is_unambiguous_series_release("La.Casa.de.Papel.S01-S05"));
+        assert!(is_unambiguous_series_release("Show.Season.1.Complete"));
+        assert!(!is_unambiguous_series_release("Ocean's 11 (2001)"));
+        assert!(!is_unambiguous_series_release("WALL.E.2008.1080p"));
+        assert!(!is_unambiguous_series_release(
+            "Season.of.the.Witch.2011.1080p"
+        ));
+
+        assert!(is_non_video_release(
+            "La La Land (2016) Original Motion Picture Soundtrack FLAC",
+            "La La Land"
+        ));
+        assert!(is_non_video_release(
+            "La La Land (2016) [WEB FLAC]",
+            "La La Land"
+        ));
+        assert!(is_non_video_release(
+            "La La Land OST MP3 320kbps",
+            "La La Land"
+        ));
+        assert!(is_non_video_release(
+            "La La Land XXX Parody 2017",
+            "La La Land"
+        ));
+        assert!(!is_non_video_release(
+            "La.La.Land.2016.1080p.BluRay.FLAC.5.1.x264",
+            "La La Land"
+        ));
+        assert!(!is_non_video_release("xXx.2002.1080p.BluRay", "xXx"));
     }
 }

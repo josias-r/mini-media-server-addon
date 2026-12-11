@@ -61,8 +61,6 @@ services:
       QBITTORRENT_PASSWORD: *qbit_pass
       JACKETT_URL: "http://jackett:9117"
       JACKETT_API_KEY: *jackett_api_key
-      # whether torznab strict query is used (must be supported by the indexer used) or a text search (more flexible, but less accurate)
-      JACKETT_SEARCH_TYPE: "text" # 'imdb' or 'text'
       DOWNLOAD_PATH: "/downloads"
       RETENTION_DAYS: *retention_days
     volumes:
