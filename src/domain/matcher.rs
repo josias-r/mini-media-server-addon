@@ -388,7 +388,17 @@ fn is_edition_or_release_word(word: &str) -> bool {
             | "cam"
             | "ts"
             | "tc"
-    )
+            | "3d"
+            | "dc"
+    ) || is_ordinal(word)
+}
+
+/// Matches ordinal tokens such as `10th`, `25th`, `1st` (used in anniversary editions).
+fn is_ordinal(word: &str) -> bool {
+    let digits_end = word
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(word.len());
+    digits_end > 0 && matches!(&word[digits_end..], "st" | "nd" | "rd" | "th")
 }
 
 fn strip_leading_article(words: &[String]) -> &[String] {
@@ -1277,6 +1287,59 @@ mod tests {
                 "tt0000002"
             ),
             Some(MovieMatchRank::TitleOnly)
+        );
+    }
+
+    #[test]
+    fn peels_anniversary_ordinal_3d_and_dc_edition_tags() {
+        let lalaland = |title: &str| {
+            match_movie_release(
+                title,
+                None,
+                &[2045],
+                None,
+                "La La Land",
+                Some(2016),
+                "tt3783958",
+            )
+        };
+        assert_eq!(
+            lalaland("La.La.Land.10th.Anniversary.Edition.2016.2160p.UHD"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            lalaland("La.La.Land.3D.2016.1080p.BluRay.Half-SBS"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            lalaland("La.La.Land.DC.2016.1080p.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Ordinals that are part of the real title must still be required
+        assert_eq!(
+            match_movie_release(
+                "Friday.the.13th.1980.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Friday the 13th",
+                Some(1980),
+                "tt0080761"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Friday.1995.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Friday the 13th",
+                Some(1980),
+                "tt0080761"
+            ),
+            None
         );
     }
 }
