@@ -352,6 +352,105 @@ pub fn looks_like_series_name(title: &str) -> bool {
         })
 }
 
+pub(crate) fn fold_latin_char(c: char) -> Option<&'static str> {
+    match c {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => Some("a"),
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => Some("A"),
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some("e"),
+        'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => Some("E"),
+        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some("i"),
+        'Í' | 'Ì' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => Some("I"),
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => Some("o"),
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => Some("O"),
+        'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some("u"),
+        'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => Some("U"),
+        'ñ' | 'ń' | 'ņ' | 'ň' => Some("n"),
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => Some("N"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some("c"),
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some("C"),
+        'ý' | 'ÿ' | 'ŷ' => Some("y"),
+        'Ý' | 'Ÿ' | 'Ŷ' => Some("Y"),
+        'ś' | 'ŝ' | 'ş' | 'š' => Some("s"),
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => Some("S"),
+        'ź' | 'ż' | 'ž' => Some("z"),
+        'Ź' | 'Ż' | 'Ž' => Some("Z"),
+        'ř' | 'ŕ' | 'ŗ' => Some("r"),
+        'Ř' | 'Ŕ' | 'Ŗ' => Some("R"),
+        'ť' | 'ţ' | 'ŧ' => Some("t"),
+        'Ť' | 'Ţ' | 'Ŧ' => Some("T"),
+        'ď' | 'đ' => Some("d"),
+        'Ď' | 'Đ' => Some("D"),
+        'ğ' | 'ĝ' | 'ġ' | 'ģ' => Some("g"),
+        'Ğ' | 'Ĝ' | 'Ġ' | 'Ģ' => Some("G"),
+        'ł' => Some("l"),
+        'Ł' => Some("L"),
+        'ð' => Some("d"),
+        'Ð' => Some("D"),
+        'þ' => Some("th"),
+        'Þ' => Some("Th"),
+        'ß' => Some("ss"),
+        'æ' => Some("ae"),
+        'Æ' => Some("AE"),
+        'œ' => Some("oe"),
+        'Œ' => Some("OE"),
+        _ => None,
+    }
+}
+
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}')
+}
+
+/// Sanitizes a media title for tracker text search: folds common Latin accents, drops
+/// apostrophes without introducing spaces, turns punctuation into spaces, and collapses whitespace.
+pub fn sanitize_search_query(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut prev_space = true;
+
+    for c in title.chars() {
+        if is_combining_diacritic(c) || matches!(c, '\'' | '’' | '‘' | '`') {
+            continue;
+        }
+        if let Some(folded) = fold_latin_char(c) {
+            out.push_str(folded);
+            prev_space = false;
+        } else if c.is_alphanumeric() {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Extracts the first 4-digit release year (`1888..=2100`) from Cinemeta `releaseInfo`.
+#[allow(dead_code)]
+pub fn parse_release_year(release_info: Option<&str>) -> Option<u32> {
+    let raw = release_info?.trim();
+    raw.split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| tok.len() == 4)
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .find(|&y| (1888..=2100).contains(&y))
+}
+
+/// Normalizes an IMDb ID (e.g. `"tt0133093"`, `"133093"`, `"TT3783958"`) to canonical `tt{:07}` form.
+pub fn normalize_imdb_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let digits = if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("tt") {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u64 = digits.parse().ok()?;
+    (num > 0).then(|| format!("tt{:07}", num))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,5 +657,40 @@ mod tests {
         );
         assert_eq!(parse_file_episode("Extras/Trailer.mkv"), None);
         assert_eq!(parse_file_episode("Show.S01E01-E08/Bonus.mkv"), None);
+    }
+
+    #[test]
+    fn sanitizes_search_queries_and_parses_metadata_helpers() {
+        assert_eq!(sanitize_search_query("La La Land"), "La La Land");
+        assert_eq!(sanitize_search_query("Ocean's Eleven"), "Oceans Eleven");
+        assert_eq!(sanitize_search_query("Don’t Look Up"), "Dont Look Up");
+        assert_eq!(
+            sanitize_search_query("Spider-Man: No Way Home"),
+            "Spider Man No Way Home"
+        );
+        assert_eq!(sanitize_search_query("WALL·E"), "WALL E");
+        assert_eq!(sanitize_search_query("Amélie"), "Amelie");
+        assert_eq!(sanitize_search_query("Fast & Furious"), "Fast Furious");
+
+        assert_eq!(parse_release_year(Some("2016")), Some(2016));
+        assert_eq!(parse_release_year(Some("2016–2020")), Some(2016));
+        assert_eq!(parse_release_year(Some("2016-12-09")), Some(2016));
+        assert_eq!(parse_release_year(Some("N/A")), None);
+        assert_eq!(parse_release_year(None), None);
+
+        assert_eq!(normalize_imdb_id("tt0133093").as_deref(), Some("tt0133093"));
+        assert_eq!(normalize_imdb_id("133093").as_deref(), Some("tt0133093"));
+        assert_eq!(
+            normalize_imdb_id(" TT3783958 ").as_deref(),
+            Some("tt3783958")
+        );
+        assert_eq!(
+            normalize_imdb_id("tt10872600").as_deref(),
+            Some("tt10872600")
+        );
+        assert_eq!(normalize_imdb_id("0000000"), None);
+        assert_eq!(normalize_imdb_id("tt0"), None);
+        assert_eq!(normalize_imdb_id("ttabc"), None);
+        assert_eq!(normalize_imdb_id(""), None);
     }
 }

@@ -105,7 +105,7 @@ pub async fn build_media_streams(
             },
             TorznabParams::SeriesSeason { query, season },
         ],
-        (false, Some(query)) => vec![TorznabParams::Movie { query }],
+        (false, Some(query)) => vec![TorznabParams::Movie { query, year: None }],
         (_, None) => vec![],
     };
 
