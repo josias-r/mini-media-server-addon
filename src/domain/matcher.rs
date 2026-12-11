@@ -385,6 +385,9 @@ fn is_edition_or_release_word(word: &str) -> bool {
             | "spanish"
             | "italian"
             | "complete"
+            | "cam"
+            | "ts"
+            | "tc"
     )
 }
 
@@ -1232,6 +1235,48 @@ mod tests {
                 "tt1160419"
             ),
             Some(MovieMatchRank::Exact)
+        );
+    }
+
+    #[test]
+    fn applies_year_after_quality_tag_and_peels_low_quality_source_tags() {
+        let dune = |title: &str| {
+            match_movie_release(title, None, &[2045], None, "Dune", Some(2021), "tt1160419")
+        };
+        assert_eq!(dune("Dune.UHD.1984.2160p.BluRay"), None);
+        assert_eq!(
+            dune("Dune.4K.2021.2160p.UHD.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        let kill_cam = |title: &str| {
+            match_movie_release(
+                title,
+                None,
+                &[2040],
+                None,
+                "Kill Cam",
+                Some(2024),
+                "tt0000001",
+            )
+        };
+        assert_eq!(
+            kill_cam("Kill.Cam.2024.1080p.WEB-DL"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(kill_cam("Kill.2024.1080p.WEB-DL"), None);
+
+        assert_eq!(
+            match_movie_release(
+                "Some.Movie.CAM.x264",
+                None,
+                &[2040],
+                None,
+                "Some Movie",
+                Some(2024),
+                "tt0000002"
+            ),
+            Some(MovieMatchRank::TitleOnly)
         );
     }
 }

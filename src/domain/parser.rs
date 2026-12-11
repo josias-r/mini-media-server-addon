@@ -546,11 +546,23 @@ fn is_movie_tech_tag(lower: &str) -> bool {
             | "av1"
             | "xvid"
             | "divx"
-            | "cam"
             | "hdcam"
             | "telesync"
             | "hdts"
     )
+}
+
+/// Latest plausible release year in a torrent name (current year plus a small margin).
+fn max_release_year() -> u32 {
+    use chrono::Datelike;
+    chrono::Utc::now().year().max(0) as u32 + 2
+}
+
+fn parse_year_token(tok: &str, max_year: u32) -> Option<u32> {
+    (tok.len() == 4)
+        .then(|| tok.parse::<u32>().ok())
+        .flatten()
+        .filter(|y| (1888..=max_year).contains(y))
 }
 
 /// Extracts the movie title and optional release year from a torrent release name.
@@ -580,16 +592,12 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
         }
     }
 
+    let max_year = max_release_year();
     let prefix = &stripped[..tech_pos];
     let last_year = split_tokens_with_offsets(prefix, true)
         .into_iter()
-        .filter(|&(start, _, tok)| start > 0 && tok.len() == 4)
-        .filter_map(|(start, _, tok)| {
-            tok.parse::<u32>()
-                .ok()
-                .filter(|&y| (1888..=2035).contains(&y))
-                .map(|y| (start, y))
-        })
+        .filter(|&(start, _, _)| start > 0)
+        .filter_map(|(start, _, tok)| parse_year_token(tok, max_year).map(|y| (start, y)))
         .next_back();
 
     let trim_chars: [char; 6] = ['(', '[', '-', '.', '_', ' '];
@@ -603,6 +611,11 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
         };
     }
 
+    // Some releases put the year after a quality tag (e.g. `Movie.4K.2016.2160p`).
+    let year_after_tag = split_tokens_with_offsets(&stripped[tech_pos..], true)
+        .into_iter()
+        .find_map(|(_, _, tok)| parse_year_token(tok, max_year));
+
     let mut title_slice = prefix;
     if let Some(bracket_idx) = prefix.find(['[', '(']) {
         let before =
@@ -615,7 +628,10 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
         .trim_end_matches(|c: char| trim_chars.contains(&c) || c == '\t')
         .to_string();
 
-    ParsedMovieRelease { title, year: None }
+    ParsedMovieRelease {
+        title,
+        year: year_after_tag,
+    }
 }
 
 static EXPLICIT_SEASON_WORD_RE: LazyLock<Regex> =
@@ -995,6 +1011,34 @@ mod tests {
             ParsedMovieRelease {
                 title: "La La Land".to_string(),
                 year: None,
+            }
+        );
+        assert_eq!(
+            parse_movie_release("La.La.Land.4K.2016.2160p.UHD.BluRay"),
+            ParsedMovieRelease {
+                title: "La.La.Land".to_string(),
+                year: Some(2016),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Dune.UHD.1984.2160p.BluRay"),
+            ParsedMovieRelease {
+                title: "Dune".to_string(),
+                year: Some(1984),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Kill.Cam.2024.1080p.WEB-DL"),
+            ParsedMovieRelease {
+                title: "Kill.Cam".to_string(),
+                year: Some(2024),
+            }
+        );
+        assert_eq!(
+            parse_movie_release("Some.Movie.2024.CAM.x264"),
+            ParsedMovieRelease {
+                title: "Some.Movie".to_string(),
+                year: Some(2024),
             }
         );
 
