@@ -389,7 +389,6 @@ test.describe.serial("Mini Media Server E2E", () => {
           config: {
             public_url: "http://localhost:7099",
             retention_days: 7,
-            jackett_search_type: "text",
           },
           users: [
             {
@@ -629,7 +628,6 @@ test.describe.serial("Mini Media Server E2E", () => {
           config: {
             public_url: "http://localhost:7099",
             retention_days: 7,
-            jackett_search_type: "text",
           },
           users: [
             {
@@ -894,7 +892,6 @@ test.describe.serial("Mini Media Server E2E", () => {
             config: {
               public_url: "http://localhost:7099",
               retention_days: 7,
-              jackett_search_type: "text",
             },
             users: [
               {

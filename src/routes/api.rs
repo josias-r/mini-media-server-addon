@@ -47,7 +47,6 @@ fn check_auth(headers: &HeaderMap, state: &AppState) -> bool {
 struct PublicInfoResponse {
     public_url: String,
     retention_days: u64,
-    jackett_search_type: String,
     version: &'static str,
 }
 
@@ -55,7 +54,6 @@ async fn public_info(State(state): State<AppState>) -> impl IntoResponse {
     Json(PublicInfoResponse {
         public_url: state.config.public_url.clone(),
         retention_days: state.config.retention_days,
-        jackett_search_type: state.config.jackett_search_type.clone(),
         version: env!("CARGO_PKG_VERSION"),
     })
 }
@@ -220,7 +218,6 @@ struct AdminHealth {
 struct AdminConfigInfo {
     public_url: String,
     retention_days: u64,
-    jackett_search_type: String,
 }
 
 #[derive(Serialize)]
@@ -293,7 +290,6 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
         config: AdminConfigInfo {
             public_url: state.config.public_url.clone(),
             retention_days: state.config.retention_days,
-            jackett_search_type: state.config.jackett_search_type.clone(),
         },
         users,
         torrents,

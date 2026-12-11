@@ -1,7 +1,6 @@
 export interface PublicInfo {
   public_url: string;
   retention_days: number;
-  jackett_search_type: string;
   version: string;
 }
 
@@ -30,7 +29,6 @@ export interface AdminHealth {
 export interface AdminConfigInfo {
   public_url: string;
   retention_days: number;
-  jackett_search_type: string;
 }
 
 export interface AdminUser {

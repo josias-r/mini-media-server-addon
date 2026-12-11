@@ -17,27 +17,15 @@ pub struct JackettResult {
 }
 
 pub enum TorznabParams {
-    MovieImdb {
-        imdb_id: String,
-    },
-    MovieText {
+    Movie {
         query: String,
     },
-    SeriesImdb {
-        imdb_id: String,
-        season: u32,
-        episode: u32,
-    },
-    SeriesText {
+    SeriesEpisode {
         query: String,
         season: u32,
         episode: u32,
     },
-    SeriesSeasonImdb {
-        imdb_id: String,
-        season: u32,
-    },
-    SeriesSeasonText {
+    SeriesSeason {
         query: String,
         season: u32,
     },
@@ -46,23 +34,10 @@ pub enum TorznabParams {
 fn build_query_string(config: &Config, params: &TorznabParams) -> String {
     let mut qs = format!("apikey={}", config.jackett_api_key);
     match params {
-        TorznabParams::MovieImdb { imdb_id } => {
-            qs.push_str(&format!("&t=movie&imdbid={}", imdb_id));
-        }
-        TorznabParams::MovieText { query } => {
+        TorznabParams::Movie { query } => {
             qs.push_str(&format!("&t=movie&q={}", urlencoding::encode(query)));
         }
-        TorznabParams::SeriesImdb {
-            imdb_id,
-            season,
-            episode,
-        } => {
-            qs.push_str(&format!(
-                "&t=tvsearch&imdbid={}&season={}&ep={}",
-                imdb_id, season, episode
-            ));
-        }
-        TorznabParams::SeriesText {
+        TorznabParams::SeriesEpisode {
             query,
             season,
             episode,
@@ -70,10 +45,7 @@ fn build_query_string(config: &Config, params: &TorznabParams) -> String {
             let q = format!("{} S{:02}E{:02}", query, season, episode);
             qs.push_str(&format!("&t=search&q={}", urlencoding::encode(&q)));
         }
-        TorznabParams::SeriesSeasonImdb { imdb_id, season } => {
-            qs.push_str(&format!("&t=tvsearch&imdbid={}&season={}", imdb_id, season));
-        }
-        TorznabParams::SeriesSeasonText { query, season } => {
+        TorznabParams::SeriesSeason { query, season } => {
             let q = format!("{} S{:02}", query, season);
             qs.push_str(&format!("&t=search&q={}", urlencoding::encode(&q)));
         }

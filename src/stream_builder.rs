@@ -46,8 +46,7 @@ pub async fn fetch_and_dedup_jackett_results(
                 continue;
             }
             let include = match (plan, filter_fn) {
-                (TorznabParams::SeriesSeasonImdb { season, .. }, _)
-                | (TorznabParams::SeriesSeasonText { season, .. }, _) => {
+                (TorznabParams::SeriesSeason { season, .. }, _) => {
                     !is_definitely_not_full_season(&r.title, *season)
                 }
                 (_, Some(f)) => !f(&r.title),
@@ -96,31 +95,18 @@ pub async fn build_media_streams(
 ) -> StreamResponse {
     let (season, episode, title, expected_title) =
         resolve_media_query(state, stremio_id, is_series).await;
-    let base_id = base_imdb_id(stremio_id).to_string();
-    let use_text = state.config.jackett_search_type == "text";
 
-    let fetch_plans = match (is_series, use_text, title) {
-        (true, true, Some(query)) => vec![
-            TorznabParams::SeriesText {
+    let fetch_plans = match (is_series, title) {
+        (true, Some(query)) => vec![
+            TorznabParams::SeriesEpisode {
                 query: query.clone(),
                 season,
                 episode,
             },
-            TorznabParams::SeriesSeasonText { query, season },
+            TorznabParams::SeriesSeason { query, season },
         ],
-        (true, _, _) => vec![
-            TorznabParams::SeriesImdb {
-                imdb_id: base_id.clone(),
-                season,
-                episode,
-            },
-            TorznabParams::SeriesSeasonImdb {
-                imdb_id: base_id,
-                season,
-            },
-        ],
-        (false, true, Some(query)) => vec![TorznabParams::MovieText { query }],
-        (false, _, _) => vec![TorznabParams::MovieImdb { imdb_id: base_id }],
+        (false, Some(query)) => vec![TorznabParams::Movie { query }],
+        (_, None) => vec![],
     };
 
     let filter_fn: Option<FilterFn> = is_series
@@ -418,7 +404,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: base_url.clone(),
             jackett_api_key: "key".to_string(),
-            jackett_search_type: "imdb".to_string(),
             qbittorrent_url: base_url,
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),
@@ -438,13 +423,13 @@ mod tests {
         };
 
         let plans = vec![
-            TorznabParams::SeriesImdb {
-                imdb_id: "tt0903747".to_string(),
+            TorznabParams::SeriesEpisode {
+                query: "Show".to_string(),
                 season: 1,
                 episode: 2,
             },
-            TorznabParams::SeriesSeasonImdb {
-                imdb_id: "tt0903747".to_string(),
+            TorznabParams::SeriesSeason {
+                query: "Show".to_string(),
                 season: 1,
             },
         ];
@@ -560,7 +545,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: base_url.clone(),
             jackett_api_key: "key".to_string(),
-            jackett_search_type: "imdb".to_string(),
             qbittorrent_url: base_url,
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),
