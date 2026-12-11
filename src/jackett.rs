@@ -36,11 +36,21 @@ pub enum TorznabParams {
     },
 }
 
+/// Sanitized search title, falling back to the trimmed raw title if sanitizing removes everything.
+fn search_title(query: &str) -> String {
+    let clean = sanitize_search_query(query);
+    if clean.is_empty() {
+        query.trim().to_string()
+    } else {
+        clean
+    }
+}
+
 fn build_query_string(config: &Config, params: &TorznabParams) -> String {
     let mut qs = format!("apikey={}", config.jackett_api_key);
     match params {
         TorznabParams::Movie { query, year } => {
-            let mut q = sanitize_search_query(query);
+            let mut q = search_title(query);
             if let Some(y) = year {
                 let y_str = y.to_string();
                 if !q.split_whitespace().any(|tok| tok == y_str) {
@@ -57,16 +67,14 @@ fn build_query_string(config: &Config, params: &TorznabParams) -> String {
             season,
             episode,
         } => {
-            let clean = sanitize_search_query(query);
-            let q = format!("{} S{:02}E{:02}", clean, season, episode);
+            let q = format!("{} S{:02}E{:02}", search_title(query), season, episode);
             qs.push_str(&format!(
                 "&t=search&cat=5000&q={}",
                 urlencoding::encode(q.trim())
             ));
         }
         TorznabParams::SeriesSeason { query, season } => {
-            let clean = sanitize_search_query(query);
-            let q = format!("{} S{:02}", clean, season);
+            let q = format!("{} S{:02}", search_title(query), season);
             qs.push_str(&format!(
                 "&t=search&cat=5000&q={}",
                 urlencoding::encode(q.trim())
@@ -380,6 +388,18 @@ mod tests {
                 }
             ),
             "apikey=test-key&t=search&cat=2000&q=1917%202019"
+        );
+
+        // Titles that sanitize to nothing keep the raw title instead of searching only the year
+        assert_eq!(
+            build_query_string(
+                &cfg,
+                &TorznabParams::Movie {
+                    query: "?!".to_string(),
+                    year: Some(2016),
+                }
+            ),
+            "apikey=test-key&t=search&cat=2000&q=%3F%21%202016"
         );
 
         assert_eq!(
