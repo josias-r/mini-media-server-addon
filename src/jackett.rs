@@ -13,11 +13,8 @@ pub struct JackettResult {
     pub link: Option<String>,
     pub magnet_uri: Option<String>,
     pub info_hash: Option<String>,
-    #[allow(dead_code)]
     pub imdb_id: Option<String>,
-    #[allow(dead_code)]
     pub categories: Vec<u32>,
-    #[allow(dead_code)]
     pub year: Option<u32>,
     pub seeders: u32,
     pub size: u64,
