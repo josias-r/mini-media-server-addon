@@ -456,27 +456,44 @@ pub struct ParsedMovieRelease {
     pub year: Option<u32>,
 }
 
-/// Folds Latin diacritics, turns `&` into `"and"`, and concatenates lowercase alphanumeric chars
-/// (matching Radarr's `CleanMovieTitle` approach).
-pub fn clean_movie_title(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for c in title.chars() {
-        if is_combining_diacritic(c) {
+/// Splits a title into lowercase alphanumeric words: folds Latin diacritics, drops apostrophes
+/// without splitting (`Don't` -> `dont`), and turns `&` into a standalone `"and"` word.
+pub fn title_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+
+    for c in s.chars() {
+        if is_combining_diacritic(c) || matches!(c, '\'' | '’' | '‘' | '`') {
             continue;
         }
         if c == '&' {
-            out.push_str("and");
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            words.push("and".to_string());
         } else if let Some(folded) = fold_latin_char(c) {
             for fc in folded.chars() {
                 if fc.is_alphanumeric() {
-                    out.extend(fc.to_lowercase());
+                    cur.extend(fc.to_lowercase());
+                } else if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
                 }
             }
         } else if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
+            cur.extend(c.to_lowercase());
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
         }
     }
-    out
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Concatenated [`title_words`] (matching Radarr's `CleanMovieTitle` approach).
+pub fn clean_movie_title(title: &str) -> String {
+    title_words(title).concat()
 }
 
 fn strip_leading_brackets(mut s: &str) -> &str {

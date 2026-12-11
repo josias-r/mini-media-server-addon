@@ -1,7 +1,7 @@
 use super::parser::{
-    clean_movie_title, fold_latin_char, is_definitely_not_full_season, is_definitely_wrong_episode,
+    clean_movie_title, is_definitely_not_full_season, is_definitely_wrong_episode,
     is_non_video_release, is_unambiguous_series_release, is_video_file, normalize_imdb_id,
-    parse_file_episode, parse_movie_release,
+    parse_file_episode, parse_movie_release, title_words,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -311,39 +311,6 @@ pub enum MovieMatchRank {
 
 static AKA_SPLIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[\s._])(?i:a\.?k\.?a\.?)(?:$|[\s._])").unwrap());
-
-fn title_words(s: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-
-    for c in s.chars() {
-        if matches!(c, '\u{0300}'..='\u{036F}' | '\'' | '’' | '‘' | '`') {
-            continue;
-        }
-        if c == '&' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            words.push("and".to_string());
-        } else if let Some(folded) = fold_latin_char(c) {
-            for fc in folded.chars() {
-                if fc.is_alphanumeric() {
-                    cur.extend(fc.to_lowercase());
-                } else if !cur.is_empty() {
-                    words.push(std::mem::take(&mut cur));
-                }
-            }
-        } else if c.is_alphanumeric() {
-            cur.extend(c.to_lowercase());
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-}
 
 fn is_edition_or_release_word(word: &str) -> bool {
     matches!(
