@@ -1342,4 +1342,40 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn rejects_trailers_and_samples_even_with_matching_imdb_id() {
+        let lalaland = |title: &str| {
+            match_movie_release(
+                title,
+                Some("tt3783958"),
+                &[2040],
+                Some(2016),
+                "La La Land",
+                Some(2016),
+                "tt3783958",
+            )
+        };
+        assert_eq!(lalaland("La.La.Land.2016.Official.Trailer.1080p"), None);
+        assert_eq!(lalaland("La.La.Land.2016.1080p.BluRay.Sample"), None);
+        assert_eq!(lalaland("La.La.Land.2016.Featurettes.1080p"), None);
+        assert_eq!(
+            lalaland("La.La.Land.2016.1080p.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Token belonging to the real title is allowed
+        assert_eq!(
+            match_movie_release(
+                "The.Sample.2023.1080p.WEB-DL",
+                None,
+                &[2040],
+                None,
+                "The Sample",
+                Some(2023),
+                "tt0000003"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+    }
 }

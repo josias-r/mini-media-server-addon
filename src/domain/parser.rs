@@ -654,8 +654,9 @@ pub fn is_unambiguous_series_release(title: &str) -> bool {
         })
 }
 
-/// Returns true for non-video releases (soundtracks/OST, audio-only FLAC/MP3, ebooks, XXX)
-/// unless the matched token is part of `expected_title`.
+/// Returns true for releases that are not the full movie: soundtracks/OST, audio-only FLAC/MP3,
+/// ebooks, XXX, and trailers/samples/featurettes, unless the matched token is part of
+/// `expected_title`.
 pub fn is_non_video_release(release_title: &str, expected_title: &str) -> bool {
     let tokenize = |s: &str| -> std::collections::HashSet<String> {
         s.to_lowercase()
@@ -668,7 +669,7 @@ pub fn is_non_video_release(release_title: &str, expected_title: &str) -> bool {
     let release_tokens = tokenize(release_title);
     let expected_tokens = tokenize(expected_title);
 
-    const HARD_NON_VIDEO: [&str; 17] = [
+    const HARD_NON_VIDEO: [&str; 22] = [
         "mp3",
         "epub",
         "pdf",
@@ -686,6 +687,11 @@ pub fn is_non_video_release(release_title: &str, expected_title: &str) -> bool {
         "soundtrack",
         "ost",
         "xxx",
+        "trailer",
+        "teaser",
+        "sample",
+        "featurette",
+        "featurettes",
     ];
     if HARD_NON_VIDEO
         .iter()
