@@ -121,14 +121,11 @@ async fn resolve_media_query(
         let episode: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
         let meta = resolve_media_metadata(&state.http_client, &state.db, "series", series_id).await;
         let title = meta.as_ref().map(|m| m.name.clone());
-        let release_year = meta
-            .as_ref()
-            .and_then(|m| parse_release_year(m.release_info.as_deref()));
         let expected_title = title
             .as_ref()
             .map(|t| format!("{} S{:02}E{:02}", t, season, episode))
             .unwrap_or_else(|| stremio_id.to_string());
-        (season, episode, title, release_year, expected_title)
+        (season, episode, title, None, expected_title)
     } else {
         let meta = resolve_media_metadata(&state.http_client, &state.db, "movie", stremio_id).await;
         let title = meta.as_ref().map(|m| m.name.clone());
