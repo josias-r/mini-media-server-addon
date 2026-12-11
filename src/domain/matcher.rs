@@ -1345,4 +1345,33 @@ mod tests {
             Some(MovieMatchRank::Exact)
         );
     }
+
+    #[test]
+    fn distinguishes_sequels_and_franchise_entries() {
+        let releases = [
+            "Paddington.2014.1080p.BluRay.x264",
+            "Paddington.2.2017.1080p.BluRay.x264",
+            "Paddington.in.Peru.2024.1080p.WEB-DL",
+            "Paddington.1-3.Collection.1080p.BluRay",
+        ];
+        let matches = |title: &str, year: u32, imdb: &str| -> Vec<Option<MovieMatchRank>> {
+            releases
+                .iter()
+                .map(|r| match_movie_release(r, None, &[2040], None, title, Some(year), imdb))
+                .collect()
+        };
+
+        assert_eq!(
+            matches("Paddington", 2014, "tt1109624"),
+            vec![Some(MovieMatchRank::Exact), None, None, None]
+        );
+        assert_eq!(
+            matches("Paddington 2", 2017, "tt4468740"),
+            vec![None, Some(MovieMatchRank::Exact), None, None]
+        );
+        assert_eq!(
+            matches("Paddington in Peru", 2024, "tt5822536"),
+            vec![None, None, Some(MovieMatchRank::Exact), None]
+        );
+    }
 }
