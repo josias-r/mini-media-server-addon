@@ -139,17 +139,6 @@ pub async fn resolve_media_metadata(
     None
 }
 
-pub async fn get_or_fetch_cinemeta_title(
-    client: &Client,
-    db: &DbClient,
-    media_type: &str,
-    imdb_id: &str,
-) -> Option<String> {
-    resolve_media_metadata(client, db, media_type, imdb_id)
-        .await
-        .map(|m| m.name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

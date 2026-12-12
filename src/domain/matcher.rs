@@ -1,7 +1,11 @@
 use super::parser::{
-    is_definitely_not_full_season, is_definitely_wrong_episode, is_video_file, parse_file_episode,
+    clean_movie_title, is_definitely_not_full_season, is_definitely_wrong_episode,
+    is_non_video_release, is_unambiguous_series_release, is_video_file, normalize_imdb_id,
+    parse_file_episode, parse_movie_release, title_words,
 };
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use strsim::levenshtein;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +300,202 @@ pub fn find_best_file_match(
             (total_distance, std::cmp::Reverse(size))
         })
         .map(|(idx, _, _)| idx)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MovieMatchRank {
+    Exact = 0,
+    CloseYear = 1,
+    TitleOnly = 2,
+}
+
+static AKA_SPLIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\s._])(?i:a\.?k\.?a\.?)(?:$|[\s._])").unwrap());
+
+fn is_edition_or_release_word(word: &str) -> bool {
+    matches!(
+        word,
+        "extended"
+            | "unrated"
+            | "uncut"
+            | "remastered"
+            | "restored"
+            | "imax"
+            | "theatrical"
+            | "directors"
+            | "director"
+            | "special"
+            | "ultimate"
+            | "collectors"
+            | "collector"
+            | "anniversary"
+            | "final"
+            | "open"
+            | "matte"
+            | "edition"
+            | "cut"
+            | "version"
+            | "proper"
+            | "repack"
+            | "internal"
+            | "limited"
+            | "hybrid"
+            | "criterion"
+            | "multi"
+            | "dual"
+            | "audio"
+            | "dubbed"
+            | "subbed"
+            | "french"
+            | "truefrench"
+            | "german"
+            | "spanish"
+            | "italian"
+            | "complete"
+            | "cam"
+            | "ts"
+            | "tc"
+            | "3d"
+            | "dc"
+    ) || is_ordinal(word)
+}
+
+/// Matches ordinal tokens such as `10th`, `25th`, `1st` (used in anniversary editions).
+fn is_ordinal(word: &str) -> bool {
+    let digits_end = word
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(word.len());
+    digits_end > 0 && matches!(&word[digits_end..], "st" | "nd" | "rd" | "th")
+}
+
+fn strip_leading_article(words: &[String]) -> &[String] {
+    if words.len() > 1 && matches!(words[0].as_str(), "the" | "a" | "an") {
+        &words[1..]
+    } else {
+        words
+    }
+}
+
+fn split_title_segments(parsed_title: &str) -> Vec<&str> {
+    let mut segments = vec![parsed_title];
+    if parsed_title.contains('/') {
+        for part in parsed_title.split('/') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed);
+            }
+        }
+    }
+    for part in AKA_SPLIT_RE.split(parsed_title) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && trimmed != parsed_title {
+            segments.push(trimmed);
+        }
+    }
+    segments
+}
+
+fn titles_match(parsed_title: &str, expected_title: &str) -> bool {
+    let expected_clean = clean_movie_title(expected_title);
+    if expected_clean.is_empty() {
+        return false;
+    }
+    let expected_alt_clean = expected_title
+        .contains('&')
+        .then(|| clean_movie_title(&expected_title.replace('&', " ")))
+        .filter(|s| !s.is_empty());
+
+    let expected_words = title_words(expected_title);
+    let expected_word_set: HashSet<&str> = expected_words.iter().map(String::as_str).collect();
+    let expected_no_article = strip_leading_article(&expected_words).concat();
+
+    for segment in split_title_segments(parsed_title) {
+        let seg_clean = clean_movie_title(segment);
+        if seg_clean == expected_clean
+            || expected_alt_clean
+                .as_deref()
+                .is_some_and(|alt| seg_clean == alt)
+        {
+            return true;
+        }
+
+        let mut words = title_words(segment);
+        while let Some(last) = words.last() {
+            if is_edition_or_release_word(last) && !expected_word_set.contains(last.as_str()) {
+                words.pop();
+            } else {
+                break;
+            }
+        }
+
+        let peeled_clean = words.concat();
+        if peeled_clean == expected_clean
+            || expected_alt_clean
+                .as_deref()
+                .is_some_and(|alt| peeled_clean == alt)
+        {
+            return true;
+        }
+
+        let cand_no_article = strip_leading_article(&words).concat();
+        if cand_no_article.len() >= 4
+            && expected_no_article.len() >= 4
+            && cand_no_article == expected_no_article
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Validates and ranks a candidate movie release against expected Cinemeta metadata.
+/// Returns `None` if the release should be filtered out as a mismatch or non-movie release.
+pub fn match_movie_release(
+    release_title: &str,
+    release_imdb_id: Option<&str>,
+    release_categories: &[u32],
+    release_year_attr: Option<u32>,
+    expected_title: &str,
+    expected_year: Option<u32>,
+    expected_imdb_id: &str,
+) -> Option<MovieMatchRank> {
+    if !release_categories.is_empty() {
+        let has_movie_or_other_cat = release_categories.iter().any(|&cat| {
+            (2000..=2999).contains(&cat) || cat == 5070 || (8000..=8999).contains(&cat)
+        });
+        if !has_movie_or_other_cat {
+            return None;
+        }
+    }
+
+    if is_unambiguous_series_release(release_title)
+        || is_non_video_release(release_title, expected_title)
+    {
+        return None;
+    }
+
+    if let (Some(got_imdb), Some(want_imdb)) = (
+        release_imdb_id.and_then(normalize_imdb_id),
+        normalize_imdb_id(expected_imdb_id),
+    ) {
+        return (got_imdb == want_imdb).then_some(MovieMatchRank::Exact);
+    }
+
+    let parsed = parse_movie_release(release_title);
+    if !titles_match(&parsed.title, expected_title) {
+        return None;
+    }
+
+    let parsed_year = parsed.year.or(release_year_attr);
+    match (expected_year, parsed_year) {
+        (Some(exp), Some(got)) => match exp.abs_diff(got) {
+            0 => Some(MovieMatchRank::Exact),
+            1 => Some(MovieMatchRank::CloseYear),
+            _ => None,
+        },
+        (Some(_), None) | (None, _) => Some(MovieMatchRank::TitleOnly),
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +834,544 @@ mod tests {
         assert_eq!(
             find_next_episode_file(&range_folder_extra, Some("Show.S01E01-E08"), 0, 1, 1),
             None
+        );
+    }
+
+    #[test]
+    fn matches_and_ranks_la_la_land_while_rejecting_false_positives() {
+        let match_lalaland = |title: &str, imdb: Option<&str>, cats: &[u32], year: Option<u32>| {
+            match_movie_release(
+                title,
+                imdb,
+                cats,
+                year,
+                "La La Land",
+                Some(2016),
+                "tt3783958",
+            )
+        };
+
+        // Valid movie releases
+        assert_eq!(
+            match_lalaland(
+                "La.La.Land.2016.1080p.BluRay.x264-SPARKS",
+                None,
+                &[2040],
+                None
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_lalaland(
+                "[YTS.MX] La La Land (2016) [2160p] [4K] [BluRay] [5.1] [YTS]",
+                Some("3783958"),
+                &[2045],
+                Some(2016)
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_lalaland(
+                "La.La.Land.2016.1080p.BluRay.REMUX.AVC.FLAC.5.1",
+                None,
+                &[2040],
+                None
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_lalaland(
+                "La La Land / Ла-Ла Ленд (2016) BDRip 1080p",
+                None,
+                &[2040],
+                None
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_lalaland("La La Land Extended Edition (2016) 1080p", None, &[], None),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.2017.1080p.BluRay.x264", None, &[2040], None),
+            Some(MovieMatchRank::CloseYear)
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.1080p.BluRay.x264", None, &[2040], None),
+            Some(MovieMatchRank::TitleOnly)
+        );
+
+        // False positives that must be rejected
+        assert_eq!(
+            match_lalaland("Landman.S01E01.1080p.WEB-DL", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("Borderlands.2024.1080p.WEB-DL", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("Land.of.Bad.2024.1080p.BluRay", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("Land.2021.1080p.BluRay", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("Zombieland.2009.1080p.BluRay", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("La.Casa.de.Papel.S01.1080p", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.2010.S01E01.1080p", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland(
+                "La.La.Land.2016.Original.Motion.Picture.Soundtrack.FLAC",
+                None,
+                &[2000],
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.2016.OST.MP3", None, &[2000], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.XXX.Parody.2017.1080p", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland("Welcome.to.La.La.Land.2016.1080p", None, &[2040], None),
+            None
+        );
+        assert_eq!(
+            match_lalaland(
+                "La.La.Land.2016.1080p.BluRay",
+                Some("tt9999999"),
+                &[2040],
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            match_lalaland("La.La.Land.2016.FLAC", None, &[3000], None),
+            None
+        );
+    }
+
+    #[test]
+    fn handles_short_year_punctuated_accented_and_remake_movie_titles() {
+        // Short titles
+        assert_eq!(
+            match_movie_release(
+                "Up.2009.1080p.BluRay.x264",
+                None,
+                &[2040],
+                None,
+                "Up",
+                Some(2009),
+                "tt1049413"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Up.in.the.Air.2009.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Up",
+                Some(2009),
+                "tt1049413"
+            ),
+            None
+        );
+        assert_eq!(
+            match_movie_release(
+                "It.2017.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "It",
+                Some(2017),
+                "tt1396484"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Her.2013.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Her",
+                Some(2013),
+                "tt1798709"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Year-in-title movies
+        assert_eq!(
+            match_movie_release(
+                "1917.2019.1080p.BluRay.x264",
+                None,
+                &[2040],
+                None,
+                "1917",
+                Some(2019),
+                "tt8579674"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Blade.Runner.2049.2017.2160p.UHD",
+                None,
+                &[2045],
+                None,
+                "Blade Runner 2049",
+                Some(2017),
+                "tt1856101"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Blade.Runner.2049.1080p.WEB-DL",
+                None,
+                &[2040],
+                None,
+                "Blade Runner 2049",
+                Some(2017),
+                "tt1856101"
+            ),
+            Some(MovieMatchRank::TitleOnly)
+        );
+        assert_eq!(
+            match_movie_release(
+                "2001.A.Space.Odyssey.1968.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "2001: A Space Odyssey",
+                Some(1968),
+                "tt0062622"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Punctuation, accents, articles, & and remakes
+        assert_eq!(
+            match_movie_release(
+                "WALL.E.2008.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "WALL·E",
+                Some(2008),
+                "tt0910970"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Oceans.Eleven.2001.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Ocean's Eleven",
+                Some(2001),
+                "tt0240772"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Dont.Look.Up.2021.1080p.NF.WEB-DL",
+                None,
+                &[2040],
+                None,
+                "Don't Look Up",
+                Some(2021),
+                "tt11286314"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Spider-Man.No.Way.Home.2021.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Spider-Man: No Way Home",
+                Some(2021),
+                "tt10872600"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Amelie.2001.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Amélie",
+                Some(2001),
+                "tt0211915"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Fast.and.Furious.2009.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Fast & Furious",
+                Some(2009),
+                "tt1013752"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Fast.Furious.2009.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Fast & Furious",
+                Some(2009),
+                "tt1013752"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Face.Off.1997.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Face/Off",
+                Some(1997),
+                "tt0119094"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Matrix.1999.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "The Matrix",
+                Some(1999),
+                "tt0133093"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "xXx.2002.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "xXx",
+                Some(2002),
+                "tt0295701"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Dune.1984.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Dune",
+                Some(2021),
+                "tt1160419"
+            ),
+            None
+        );
+        assert_eq!(
+            match_movie_release(
+                "Dune.2021.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Dune",
+                Some(2021),
+                "tt1160419"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+    }
+
+    #[test]
+    fn applies_year_after_quality_tag_and_peels_low_quality_source_tags() {
+        let dune = |title: &str| {
+            match_movie_release(title, None, &[2045], None, "Dune", Some(2021), "tt1160419")
+        };
+        assert_eq!(dune("Dune.UHD.1984.2160p.BluRay"), None);
+        assert_eq!(
+            dune("Dune.4K.2021.2160p.UHD.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        let kill_cam = |title: &str| {
+            match_movie_release(
+                title,
+                None,
+                &[2040],
+                None,
+                "Kill Cam",
+                Some(2024),
+                "tt0000001",
+            )
+        };
+        assert_eq!(
+            kill_cam("Kill.Cam.2024.1080p.WEB-DL"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(kill_cam("Kill.2024.1080p.WEB-DL"), None);
+
+        assert_eq!(
+            match_movie_release(
+                "Some.Movie.CAM.x264",
+                None,
+                &[2040],
+                None,
+                "Some Movie",
+                Some(2024),
+                "tt0000002"
+            ),
+            Some(MovieMatchRank::TitleOnly)
+        );
+    }
+
+    #[test]
+    fn peels_anniversary_ordinal_3d_and_dc_edition_tags() {
+        let lalaland = |title: &str| {
+            match_movie_release(
+                title,
+                None,
+                &[2045],
+                None,
+                "La La Land",
+                Some(2016),
+                "tt3783958",
+            )
+        };
+        assert_eq!(
+            lalaland("La.La.Land.10th.Anniversary.Edition.2016.2160p.UHD"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            lalaland("La.La.Land.3D.2016.1080p.BluRay.Half-SBS"),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            lalaland("La.La.Land.DC.2016.1080p.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Ordinals that are part of the real title must still be required
+        assert_eq!(
+            match_movie_release(
+                "Friday.the.13th.1980.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Friday the 13th",
+                Some(1980),
+                "tt0080761"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+        assert_eq!(
+            match_movie_release(
+                "Friday.1995.1080p.BluRay",
+                None,
+                &[2040],
+                None,
+                "Friday the 13th",
+                Some(1980),
+                "tt0080761"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_trailers_and_samples_even_with_matching_imdb_id() {
+        let lalaland = |title: &str| {
+            match_movie_release(
+                title,
+                Some("tt3783958"),
+                &[2040],
+                Some(2016),
+                "La La Land",
+                Some(2016),
+                "tt3783958",
+            )
+        };
+        assert_eq!(lalaland("La.La.Land.2016.Official.Trailer.1080p"), None);
+        assert_eq!(lalaland("La.La.Land.2016.1080p.BluRay.Sample"), None);
+        assert_eq!(lalaland("La.La.Land.2016.Featurettes.1080p"), None);
+        assert_eq!(
+            lalaland("La.La.Land.2016.1080p.BluRay"),
+            Some(MovieMatchRank::Exact)
+        );
+
+        // Token belonging to the real title is allowed
+        assert_eq!(
+            match_movie_release(
+                "The.Sample.2023.1080p.WEB-DL",
+                None,
+                &[2040],
+                None,
+                "The Sample",
+                Some(2023),
+                "tt0000003"
+            ),
+            Some(MovieMatchRank::Exact)
+        );
+    }
+
+    #[test]
+    fn distinguishes_sequels_and_franchise_entries() {
+        let releases = [
+            "Paddington.2014.1080p.BluRay.x264",
+            "Paddington.2.2017.1080p.BluRay.x264",
+            "Paddington.in.Peru.2024.1080p.WEB-DL",
+            "Paddington.1-3.Collection.1080p.BluRay",
+        ];
+        let matches = |title: &str, year: u32, imdb: &str| -> Vec<Option<MovieMatchRank>> {
+            releases
+                .iter()
+                .map(|r| match_movie_release(r, None, &[2040], None, title, Some(year), imdb))
+                .collect()
+        };
+
+        assert_eq!(
+            matches("Paddington", 2014, "tt1109624"),
+            vec![Some(MovieMatchRank::Exact), None, None, None]
+        );
+        assert_eq!(
+            matches("Paddington 2", 2017, "tt4468740"),
+            vec![None, Some(MovieMatchRank::Exact), None, None]
+        );
+        assert_eq!(
+            matches("Paddington in Peru", 2024, "tt5822536"),
+            vec![None, None, Some(MovieMatchRank::Exact), None]
         );
     }
 }

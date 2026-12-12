@@ -558,7 +558,6 @@ mod tests {
             public_url: "http://localhost:3000".to_string(),
             jackett_url: "http://localhost:9117".to_string(),
             jackett_api_key: "test".to_string(),
-            jackett_search_type: "text".to_string(),
             qbittorrent_url: format!("http://{}", addr),
             qbittorrent_username: "admin".to_string(),
             qbittorrent_password: "admin".to_string(),

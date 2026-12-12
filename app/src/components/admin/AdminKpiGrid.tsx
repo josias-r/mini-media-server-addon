@@ -76,15 +76,14 @@ export function AdminKpiGrid({ stats, config, onNavigate }: AdminKpiGridProps) {
 
       <div class="rounded-2xl border border-slate-800 bg-slate-900/70 p-3.5 sm:p-4">
         <div class="flex items-center justify-between text-xs font-medium text-slate-400">
-          <span>Policy &amp; Indexer</span>
+          <span>Retention Policy</span>
           <Server class="h-4 w-4 shrink-0 text-amber-400" />
         </div>
         <p class="mt-2 text-xl font-bold text-white tabular-nums sm:text-2xl">
           {config?.retention_days ? `${config.retention_days} Days` : "Unlimited"}
         </p>
         <p class="mt-1 text-xs text-slate-400">
-          Retention • Search:{" "}
-          <span class="font-mono text-slate-300">{config?.jackett_search_type ?? "—"}</span>
+          {config?.retention_days ? "Auto-delete inactive torrents" : "Manual cleanup only"}
         </p>
       </div>
     </section>
