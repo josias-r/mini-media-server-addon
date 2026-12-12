@@ -64,6 +64,7 @@ pub fn build_meta_preview(entry: &MediaHistoryEntry, meta: Option<MediaMetadata>
         description: None,
         release_info: None,
         imdb_rating: None,
+        country: None,
     });
 
     let (mut description, mut release_info) = (m.description, m.release_info);
@@ -328,6 +329,7 @@ mod tests {
             description: Some("A chemistry teacher turns to crime.".to_string()),
             release_info: Some("2008-2013".to_string()),
             imdb_rating: Some("9.5".to_string()),
+            country: None,
         };
 
         let preview = build_meta_preview(&series_entry, Some(cached));

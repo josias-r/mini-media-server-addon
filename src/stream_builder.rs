@@ -804,6 +804,7 @@ mod tests {
             description: None,
             release_info: Some("2016".to_string()),
             imdb_rating: Some("8.0".to_string()),
+            country: None,
         })
         .unwrap();
 
@@ -930,6 +931,7 @@ mod tests {
             description: None,
             release_info: Some("2016".to_string()),
             imdb_rating: None,
+            country: None,
         })
         .unwrap();
 

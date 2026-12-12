@@ -20,6 +20,7 @@ struct Meta {
     release_info: Option<serde_json::Value>,
     #[serde(rename = "imdbRating")]
     imdb_rating: Option<serde_json::Value>,
+    country: Option<serde_json::Value>,
 }
 
 fn metahub_url(kind: &str, imdb_id: &str) -> String {
@@ -50,6 +51,27 @@ fn value_to_non_empty_string(opt: Option<serde_json::Value>) -> Option<String> {
     match opt {
         Some(serde_json::Value::String(s)) => non_empty_string(Some(s)),
         Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn value_to_country_string(opt: Option<serde_json::Value>) -> Option<String> {
+    match opt {
+        Some(serde_json::Value::String(s)) => non_empty_string(Some(s)),
+        Some(serde_json::Value::Array(items)) => {
+            let parts: Vec<String> = items
+                .into_iter()
+                .filter_map(|v| match v {
+                    serde_json::Value::String(s) => non_empty_string(Some(s)),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(", "))
+            }
+        }
         _ => None,
     }
 }
@@ -93,6 +115,7 @@ pub async fn fetch_cinemeta_metadata(
                         description: non_empty_string(meta.description),
                         release_info: value_to_non_empty_string(meta.release_info),
                         imdb_rating: value_to_non_empty_string(meta.imdb_rating),
+                        country: value_to_country_string(meta.country),
                     });
                 }
             } else {
@@ -153,7 +176,8 @@ mod tests {
                 "logo": null,
                 "description": "Mind heist",
                 "releaseInfo": 2010,
-                "imdbRating": 8.8
+                "imdbRating": 8.8,
+                "country": "United Kingdom, United States"
             }
         });
         let parsed: MetaResponse = serde_json::from_value(raw).unwrap();
@@ -167,7 +191,22 @@ mod tests {
             value_to_non_empty_string(meta.imdb_rating).as_deref(),
             Some("8.8")
         );
+        assert_eq!(
+            value_to_country_string(meta.country).as_deref(),
+            Some("United Kingdom, United States")
+        );
         assert_eq!(non_empty_string(meta.background), None);
+
+        assert_eq!(
+            value_to_country_string(Some(serde_json::json!(" United States "))).as_deref(),
+            Some("United States")
+        );
+        assert_eq!(
+            value_to_country_string(Some(serde_json::json!(["United Kingdom", "United States"])))
+                .as_deref(),
+            Some("United Kingdom, United States")
+        );
+        assert_eq!(value_to_country_string(Some(serde_json::Value::Null)), None);
     }
 
     #[test]
