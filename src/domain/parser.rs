@@ -512,7 +512,7 @@ fn strip_leading_brackets(mut s: &str) -> &str {
     }
 }
 
-fn split_tokens_with_offsets(s: &str, split_hyphen: bool) -> Vec<(usize, usize, &str)> {
+pub(crate) fn split_tokens_with_offsets(s: &str, split_hyphen: bool) -> Vec<(usize, usize, &str)> {
     let mut tokens = Vec::new();
     let mut tok_start: Option<usize> = None;
 
@@ -569,25 +569,8 @@ fn is_movie_tech_tag(lower: &str) -> bool {
     )
 }
 
-/// Latest plausible release year in a torrent name (current year plus a small margin).
-fn max_release_year() -> u32 {
-    use chrono::Datelike;
-    chrono::Utc::now().year().max(0) as u32 + 2
-}
-
-fn parse_year_token(tok: &str, max_year: u32) -> Option<u32> {
-    (tok.len() == 4)
-        .then(|| tok.parse::<u32>().ok())
-        .flatten()
-        .filter(|y| (1888..=max_year).contains(y))
-}
-
-/// Extracts the movie title and optional release year from a torrent release name.
-pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
-    let stripped = strip_video_extension(strip_leading_brackets(raw.trim()));
-
-    let mut tech_pos = stripped.len();
-    'outer: for (start, _end, tok) in split_tokens_with_offsets(stripped, false) {
+fn find_tech_tag_pos(stripped: &str) -> usize {
+    for (start, _end, tok) in split_tokens_with_offsets(stripped, false) {
         if start == 0 {
             continue;
         }
@@ -597,17 +580,35 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
             || lower.starts_with("blu-ray-")
             || lower.starts_with("web-dl-")
         {
-            tech_pos = start;
-            break;
+            return start;
         }
         for (sub_start, _sub_end, sub_tok) in split_tokens_with_offsets(tok, true) {
             let abs_start = start + sub_start;
             if abs_start > 0 && is_movie_tech_tag(&sub_tok.to_ascii_lowercase()) {
-                tech_pos = abs_start;
-                break 'outer;
+                return abs_start;
             }
         }
     }
+    stripped.len()
+}
+
+/// Latest plausible release year in a torrent name (current year plus a small margin).
+pub(crate) fn max_release_year() -> u32 {
+    use chrono::Datelike;
+    chrono::Utc::now().year().max(0) as u32 + 2
+}
+
+pub(crate) fn parse_year_token(tok: &str, max_year: u32) -> Option<u32> {
+    (tok.len() == 4)
+        .then(|| tok.parse::<u32>().ok())
+        .flatten()
+        .filter(|y| (1888..=max_year).contains(y))
+}
+
+/// Extracts the movie title and optional release year from a torrent release name.
+pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
+    let stripped = strip_video_extension(strip_leading_brackets(raw.trim()));
+    let tech_pos = find_tech_tag_pos(stripped);
 
     let max_year = max_release_year();
     let prefix = &stripped[..tech_pos];
@@ -649,6 +650,158 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
         title,
         year: year_after_tag,
     }
+}
+
+/// Maps Cinemeta `country` metadata (e.g. `"United Kingdom, United States"`) into
+/// deduplicated 2-letter lowercase scene country codes in listed order.
+#[allow(dead_code)]
+pub fn parse_country_codes(country: Option<&str>) -> Vec<&'static str> {
+    let Some(raw) = country else {
+        return Vec::new();
+    };
+    let mut codes = Vec::new();
+    for part in raw.split(',') {
+        let code = match part.trim().to_ascii_lowercase().as_str() {
+            "united states" | "united states of america" | "usa" | "us" => Some("us"),
+            "united kingdom" | "uk" | "great britain" => Some("uk"),
+            "australia" | "au" | "aus" => Some("au"),
+            "canada" | "ca" => Some("ca"),
+            "new zealand" | "nz" => Some("nz"),
+            "ireland" | "ie" => Some("ie"),
+            "south africa" | "za" => Some("za"),
+            "france" | "fr" => Some("fr"),
+            "germany" | "west germany" | "de" => Some("de"),
+            "spain" | "es" => Some("es"),
+            "italy" | "it" => Some("it"),
+            "japan" | "jp" => Some("jp"),
+            "south korea" | "korea" | "kr" => Some("kr"),
+            "sweden" | "se" => Some("se"),
+            "norway" | "no" => Some("no"),
+            "denmark" | "dk" => Some("dk"),
+            "netherlands" | "nl" => Some("nl"),
+            "belgium" | "be" => Some("be"),
+            "poland" | "pl" => Some("pl"),
+            "brazil" | "br" => Some("br"),
+            "mexico" | "mx" => Some("mx"),
+            "israel" | "il" => Some("il"),
+            "russia" | "soviet union" | "ru" => Some("ru"),
+            "india" | "in" => Some("in"),
+            "china" | "cn" => Some("cn"),
+            "hong kong" | "hk" => Some("hk"),
+            "switzerland" | "ch" => Some("ch"),
+            "austria" | "at" => Some("at"),
+            _ => None,
+        };
+        if let Some(c) = code
+            && !codes.contains(&c)
+        {
+            codes.push(c);
+        }
+    }
+    codes
+}
+
+/// Parses a trailing scene country tag from a series release title, avoiding collisions with
+/// common English words (`in`, `no`, `be`, `it`, `at`, `can`, `gb`) and mixed-case `Us`.
+#[allow(dead_code)]
+pub(crate) fn parse_release_country_token(raw_tok: &str, bracketed: bool) -> Option<&'static str> {
+    if raw_tok.eq_ignore_ascii_case("us") {
+        return (bracketed || raw_tok == "US" || raw_tok == "us").then_some("us");
+    }
+    match raw_tok.to_ascii_lowercase().as_str() {
+        "usa" => Some("us"),
+        "uk" => Some("uk"),
+        "au" | "aus" | "australia" => Some("au"),
+        "ca" | "canada" => Some("ca"),
+        "nz" => Some("nz"),
+        "za" => Some("za"),
+        "ie" => Some("ie"),
+        "fr" => Some("fr"),
+        "de" => Some("de"),
+        "es" => Some("es"),
+        "jp" => Some("jp"),
+        "kr" => Some("kr"),
+        "se" => Some("se"),
+        "dk" => Some("dk"),
+        "nl" => Some("nl"),
+        "pl" => Some("pl"),
+        "br" => Some("br"),
+        "mx" => Some("mx"),
+        "il" => Some("il"),
+        "ru" => Some("ru"),
+        "hk" => Some("hk"),
+        "ch" => Some("ch"),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+static SERIES_SXX_EXX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\(\[])S\d{1,2}[.\s_-]*E\d{1,3}(?:(?:-?E|-)\d{1,3})?(?:V\d+)?(?:$|[\s._\-\)\]])").unwrap()
+});
+#[allow(dead_code)]
+static SERIES_SXX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\(\[])S(?:0[1-9]|[1-9]\d)(?:(?:-?S?)\d{2})?(?:$|[\s._\-\)\]])")
+        .unwrap()
+});
+#[allow(dead_code)]
+static SERIES_SEASON_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\(\[])SEASONS?[.\s_-]+\d{1,2}(?:$|[\s._\-\)\]])").unwrap()
+});
+#[allow(dead_code)]
+static SERIES_AX_B_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\(\[])(\d{1,2})X\d{1,3}(?:-\d{1,3})?(?:$|[\s._\-\)\]])").unwrap()
+});
+#[allow(dead_code)]
+static SERIES_EP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s._\-\(\[])(?:EP|EPISODE|E)[.\s_-]*\d{1,3}(?:(?:-?E|-)\d{1,3})?(?:V\d+)?(?:$|[\s._\-\)\]])").unwrap()
+});
+#[allow(dead_code)]
+static SERIES_DASH_EP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|\s)-\s+\d{1,3}(?:-\d{1,3})?(?:V\d+)?(?:\s|\[|\(|$|_|\.)").unwrap()
+});
+
+/// Extracts the show title prefix before season/episode or video quality markers while
+/// preserving trailing `(US)` / `(UK)` / `(2005)` qualifiers for downstream disambiguation.
+#[allow(dead_code)]
+pub fn extract_series_title_prefix(raw: &str) -> String {
+    let stripped = strip_video_extension(strip_leading_brackets(raw.trim()));
+
+    let mut marker_pos: Option<usize> = None;
+    for re in [
+        &*SERIES_SXX_EXX_RE,
+        &*SERIES_SXX_RE,
+        &*SERIES_SEASON_WORD_RE,
+    ] {
+        if let Some(m) = re.find(stripped) {
+            marker_pos = Some(marker_pos.map_or(m.start(), |prev| prev.min(m.start())));
+        }
+    }
+    if let Some(caps) = SERIES_AX_B_RE.captures_iter(stripped).find(|caps| {
+        caps.get(1)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .is_some_and(|s| s < 30)
+    }) && let Some(m) = caps.get(0)
+    {
+        marker_pos = Some(marker_pos.map_or(m.start(), |prev| prev.min(m.start())));
+    }
+
+    if marker_pos.is_none() {
+        for re in [&*SERIES_EP_RE, &*SERIES_DASH_EP_RE] {
+            if let Some(m) = re.find(stripped)
+                && m.start() > 0
+            {
+                marker_pos = Some(marker_pos.map_or(m.start(), |prev| prev.min(m.start())));
+            }
+        }
+    }
+
+    let tech_pos = find_tech_tag_pos(stripped);
+    let cut_pos = marker_pos.map_or(tech_pos, |m| m.min(tech_pos));
+
+    stripped[..cut_pos]
+        .trim_end_matches(['-', '.', '_', ' ', '\t', ':'])
+        .to_string()
 }
 
 static EXPLICIT_SEASON_WORD_RE: LazyLock<Regex> =
@@ -1100,5 +1253,63 @@ mod tests {
             "La La Land"
         ));
         assert!(!is_non_video_release("xXx.2002.1080p.BluRay", "xXx"));
+    }
+
+    #[test]
+    fn parses_country_codes_and_series_title_prefixes() {
+        assert_eq!(parse_country_codes(Some("United States")), vec!["us"]);
+        assert_eq!(parse_country_codes(Some("United Kingdom")), vec!["uk"]);
+        assert_eq!(
+            parse_country_codes(Some("United Kingdom, United States, United Kingdom")),
+            vec!["uk", "us"]
+        );
+        assert_eq!(parse_country_codes(Some("Australia")), vec!["au"]);
+        assert_eq!(parse_country_codes(None), Vec::<&str>::new());
+
+        assert_eq!(parse_release_country_token("US", false), Some("us"));
+        assert_eq!(parse_release_country_token("us", false), Some("us"));
+        assert_eq!(parse_release_country_token("Us", true), Some("us"));
+        assert_eq!(parse_release_country_token("Us", false), None);
+        assert_eq!(parse_release_country_token("UK", false), Some("uk"));
+        assert_eq!(parse_release_country_token("Australia", false), Some("au"));
+        assert_eq!(parse_release_country_token("in", false), None);
+        assert_eq!(parse_release_country_token("it", false), None);
+        assert_eq!(parse_release_country_token("gb", false), None);
+
+        assert_eq!(
+            extract_series_title_prefix("The.Office.US.S01E01.1080p.WEB-DL.mkv"),
+            "The.Office.US"
+        );
+        assert_eq!(
+            extract_series_title_prefix("The Office (UK) S01.COMPLETE.1080p"),
+            "The Office (UK)"
+        );
+        assert_eq!(
+            extract_series_title_prefix("The.Office.2005.S01E01.720p"),
+            "The.Office.2005"
+        );
+        assert_eq!(
+            extract_series_title_prefix("Doctor Who (2005) S01-S13 COMPLETE"),
+            "Doctor Who (2005)"
+        );
+        assert_eq!(
+            extract_series_title_prefix("Avatar: The Last Airbender - S01 to S03 - 1080p"),
+            "Avatar: The Last Airbender"
+        );
+        assert_eq!(
+            extract_series_title_prefix("Show.Seasons.1-4.1080p.BluRay"),
+            "Show"
+        );
+        assert_eq!(
+            extract_series_title_prefix("The.Office.Complete.Series.1080p.BluRay"),
+            "The.Office.Complete.Series"
+        );
+        assert_eq!(extract_series_title_prefix("Show.1x02.720p.HDTV"), "Show");
+        assert_eq!(
+            extract_series_title_prefix("[SubsPlease] Bocchi the Rock! - 02 (1080p) [ABCD].mkv"),
+            "Bocchi the Rock!"
+        );
+        assert_eq!(extract_series_title_prefix("Amélie.S01E01.1080p"), "Amélie");
+        assert_eq!(extract_series_title_prefix("S01E01.1080p.WEB-DL"), "");
     }
 }
