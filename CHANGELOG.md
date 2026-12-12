@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.4.2](https://github.com/josias-r/mini-media-server-addon/compare/v0.4.1...v0.4.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **jackett:** fall back to raw title when sanitized search query is empty ([48f6c1d](https://github.com/josias-r/mini-media-server-addon/commit/48f6c1d2f547d2a5fd43a99a361db759c8abf2b8))
+* **jackett:** scope text queries by Torznab category and parse release metadata ([3438026](https://github.com/josias-r/mini-media-server-addon/commit/34380261010211b79e9d39e42cec84de00799b09))
+* **matcher:** peel anniversary ordinals and 3D/DC edition tags from release titles ([3d5b9f8](https://github.com/josias-r/mini-media-server-addon/commit/3d5b9f8ebaf4f8303465564403c8127281945a4f))
+* **matcher:** reject trailer, teaser, sample and featurette releases ([c626374](https://github.com/josias-r/mini-media-server-addon/commit/c62637442716b364f7ac1958f2a43771aaaf800a))
+* **parser:** detect release years after quality tags and stop truncating titles on CAM ([fd718e8](https://github.com/josias-r/mini-media-server-addon/commit/fd718e8b0520dcacb3e4a56197e522ddf76b5ff7))
+* **search:** filter and rank movie torrents by title, year, and metadata ([a8c238f](https://github.com/josias-r/mini-media-server-addon/commit/a8c238f393c39fd62e2cf85e2bbe65934056b05a))
+* **search:** harden movie release matching edge cases ([4896c4f](https://github.com/josias-r/mini-media-server-addon/commit/4896c4f539f340e358d10adb6d0abb6a7c10e8da))
+
+
+### Code Refactoring
+
+* **jackett:** remove unused JACKETT_SEARCH_TYPE config and IMDb search mode ([4a9f8d4](https://github.com/josias-r/mini-media-server-addon/commit/4a9f8d42396e145106d098f3803683631c00b031))
+* **search:** share title word folding and drop unused series release year ([e32c24b](https://github.com/josias-r/mini-media-server-addon/commit/e32c24b3aad26dacbbcd53faacd44428ab881cf6))
+
 ## [0.4.1](https://github.com/josias-r/mini-media-server-addon/compare/v0.4.0...v0.4.1) (2026-11-24)
 
 
