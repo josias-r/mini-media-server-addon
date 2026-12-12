@@ -1,8 +1,12 @@
 use crate::cinemeta::resolve_media_metadata;
 use crate::config::AppState;
-use crate::domain::matcher::{is_extra_or_sample_relative_to, match_movie_release};
+use crate::domain::matcher::{
+    SeriesEditionConflict, SeriesMatchOutcome, is_extra_or_sample_relative_to, match_movie_release,
+    match_series_release,
+};
 use crate::domain::parser::{
-    is_definitely_not_full_season, is_definitely_wrong_episode, is_video_file, parse_release_year,
+    is_definitely_not_full_season, is_definitely_wrong_episode, is_video_file, parse_country_codes,
+    parse_release_year, sanitize_search_query,
 };
 use crate::domain::{base_imdb_id, match_best_qbit_file};
 use crate::jackett::{JackettResult, TorznabParams, fetch_jackett_results};
@@ -15,10 +19,20 @@ use std::sync::Arc;
 pub type FilterFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Debug, Clone)]
-pub struct MovieMatchContext {
-    pub title: String,
-    pub year: Option<u32>,
-    pub imdb_id: String,
+pub enum MediaMatchContext {
+    Movie {
+        title: String,
+        year: Option<u32>,
+        imdb_id: String,
+    },
+    Series {
+        title: String,
+        year: Option<u32>,
+        countries: Vec<&'static str>,
+        imdb_id: String,
+        season: u32,
+        episode: u32,
+    },
 }
 
 pub struct StreamItem {
@@ -28,12 +42,19 @@ pub struct StreamItem {
     pub seeders: u32,
 }
 
-pub async fn fetch_and_dedup_jackett_results(
+struct FetchMatchBatch {
+    results: Vec<(JackettResult, u8)>,
+    saw_country_conflict: bool,
+    saw_year_conflict: bool,
+}
+
+async fn fetch_and_match_batch(
     state: &AppState,
     fetch_plans: &[TorznabParams],
     filter_fn: &Option<FilterFn>,
-    movie_ctx: Option<&MovieMatchContext>,
-) -> Vec<(JackettResult, u8)> {
+    match_ctx: Option<&MediaMatchContext>,
+    seen: &mut HashSet<String>,
+) -> FetchMatchBatch {
     let plan_results = join_all(
         fetch_plans
             .iter()
@@ -42,7 +63,8 @@ pub async fn fetch_and_dedup_jackett_results(
     .await;
 
     let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut saw_country_conflict = false;
+    let mut saw_year_conflict = false;
 
     for (plan, items) in fetch_plans.iter().zip(plan_results) {
         for r in items {
@@ -54,26 +76,64 @@ pub async fn fetch_and_dedup_jackett_results(
             if seen.contains(&key) {
                 continue;
             }
-            let rank_opt = if let Some(ctx) = movie_ctx {
-                match_movie_release(
+            let rank_opt = match match_ctx {
+                Some(MediaMatchContext::Movie {
+                    title,
+                    year,
+                    imdb_id,
+                }) => match_movie_release(
                     &r.title,
                     r.imdb_id.as_deref(),
                     &r.categories,
                     r.year,
-                    &ctx.title,
-                    ctx.year,
-                    &ctx.imdb_id,
+                    title,
+                    *year,
+                    imdb_id,
                 )
-                .map(|rank| rank as u8)
-            } else {
-                let include = match (plan, filter_fn) {
-                    (TorznabParams::SeriesSeason { season, .. }, _) => {
-                        !is_definitely_not_full_season(&r.title, *season)
+                .map(|rank| rank as u8),
+                Some(MediaMatchContext::Series {
+                    title,
+                    year,
+                    countries,
+                    imdb_id,
+                    season,
+                    episode,
+                }) => {
+                    let is_season_pack_query = matches!(plan, TorznabParams::SeriesSeason { .. });
+                    match match_series_release(
+                        &r.title,
+                        r.imdb_id.as_deref(),
+                        &r.categories,
+                        title,
+                        *year,
+                        countries,
+                        imdb_id,
+                        is_season_pack_query,
+                        *season,
+                        *episode,
+                    ) {
+                        SeriesMatchOutcome::Matched(rank) => Some(rank as u8),
+                        SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country) => {
+                            saw_country_conflict = true;
+                            None
+                        }
+                        SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year) => {
+                            saw_year_conflict = true;
+                            None
+                        }
+                        SeriesMatchOutcome::Rejected => None,
                     }
-                    (_, Some(f)) => !f(&r.title),
-                    _ => true,
-                };
-                include.then_some(0)
+                }
+                None => {
+                    let include = match (plan, filter_fn) {
+                        (TorznabParams::SeriesSeason { season, .. }, _) => {
+                            !is_definitely_not_full_season(&r.title, *season)
+                        }
+                        (_, Some(f)) => !f(&r.title),
+                        _ => true,
+                    };
+                    include.then_some(0)
+                }
             };
 
             if let Some(rank) = rank_opt {
@@ -82,38 +142,107 @@ pub async fn fetch_and_dedup_jackett_results(
             }
         }
     }
-    results
+
+    FetchMatchBatch {
+        results,
+        saw_country_conflict,
+        saw_year_conflict,
+    }
 }
 
 async fn fetch_matched_jackett_results(
     state: &AppState,
     fetch_plans: &[TorznabParams],
     filter_fn: &Option<FilterFn>,
-    movie_ctx: Option<&MovieMatchContext>,
+    match_ctx: Option<&MediaMatchContext>,
 ) -> Vec<(JackettResult, u8)> {
-    let results = fetch_and_dedup_jackett_results(state, fetch_plans, filter_fn, movie_ctx).await;
+    let mut seen = HashSet::new();
+    let mut batch =
+        fetch_and_match_batch(state, fetch_plans, filter_fn, match_ctx, &mut seen).await;
 
-    if results.is_empty()
-        && let Some(ctx) = movie_ctx
-        && fetch_plans
-            .iter()
-            .any(|p| matches!(p, TorznabParams::Movie { year: Some(_), .. }))
-    {
-        let fallback_plans = vec![TorznabParams::Movie {
-            query: ctx.title.clone(),
-            year: None,
-        }];
-        return fetch_and_dedup_jackett_results(state, &fallback_plans, filter_fn, movie_ctx).await;
+    match match_ctx {
+        Some(MediaMatchContext::Movie { title, .. })
+            if batch.results.is_empty()
+                && fetch_plans
+                    .iter()
+                    .any(|p| matches!(p, TorznabParams::Movie { year: Some(_), .. })) =>
+        {
+            let fallback_plans = vec![TorznabParams::Movie {
+                query: title.clone(),
+                year: None,
+            }];
+            return fetch_and_match_batch(state, &fallback_plans, filter_fn, match_ctx, &mut seen)
+                .await
+                .results;
+        }
+        Some(MediaMatchContext::Series {
+            title,
+            year,
+            countries,
+            season,
+            episode,
+            ..
+        }) if batch.saw_country_conflict || batch.saw_year_conflict => {
+            let qualifier = if batch.saw_country_conflict && countries.len() == 1 {
+                Some(countries[0].to_ascii_uppercase())
+            } else if let Some(y) = year {
+                Some(y.to_string())
+            } else if countries.len() == 1 {
+                Some(countries[0].to_ascii_uppercase())
+            } else {
+                None
+            };
+
+            if let Some(qual) = qualifier {
+                let sanitized = sanitize_search_query(title);
+                let already_has_qual = sanitized
+                    .split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case(&qual));
+                if !already_has_qual {
+                    let qual_query = format!("{} {}", title, qual);
+                    let fallback_plans = vec![
+                        TorznabParams::SeriesEpisode {
+                            query: qual_query.clone(),
+                            season: *season,
+                            episode: *episode,
+                        },
+                        TorznabParams::SeriesSeason {
+                            query: qual_query,
+                            season: *season,
+                        },
+                    ];
+                    let extra = fetch_and_match_batch(
+                        state,
+                        &fallback_plans,
+                        filter_fn,
+                        match_ctx,
+                        &mut seen,
+                    )
+                    .await;
+                    batch.results.extend(extra.results);
+                }
+            }
+        }
+        _ => {}
     }
 
-    results
+    batch.results
+}
+
+struct ResolvedMediaQuery {
+    season: u32,
+    episode: u32,
+    title: Option<String>,
+    release_year: Option<u32>,
+    country: Option<String>,
+    expected_title: String,
 }
 
 async fn resolve_media_query(
     state: &AppState,
     stremio_id: &str,
     is_series: bool,
-) -> (u32, u32, Option<String>, Option<u32>, String) {
+) -> ResolvedMediaQuery {
     if is_series {
         let mut parts = stremio_id.split(':');
         let series_id = parts.next().unwrap_or(stremio_id);
@@ -121,19 +250,38 @@ async fn resolve_media_query(
         let episode: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
         let meta = resolve_media_metadata(&state.http_client, &state.db, "series", series_id).await;
         let title = meta.as_ref().map(|m| m.name.clone());
+        let release_year = meta
+            .as_ref()
+            .and_then(|m| parse_release_year(m.release_info.as_deref()));
+        let country = meta.as_ref().and_then(|m| m.country.clone());
         let expected_title = title
             .as_ref()
             .map(|t| format!("{} S{:02}E{:02}", t, season, episode))
             .unwrap_or_else(|| stremio_id.to_string());
-        (season, episode, title, None, expected_title)
+        ResolvedMediaQuery {
+            season,
+            episode,
+            title,
+            release_year,
+            country,
+            expected_title,
+        }
     } else {
         let meta = resolve_media_metadata(&state.http_client, &state.db, "movie", stremio_id).await;
         let title = meta.as_ref().map(|m| m.name.clone());
         let release_year = meta
             .as_ref()
             .and_then(|m| parse_release_year(m.release_info.as_deref()));
+        let country = meta.as_ref().and_then(|m| m.country.clone());
         let expected_title = title.clone().unwrap_or_else(|| stremio_id.to_string());
-        (1, 1, title, release_year, expected_title)
+        ResolvedMediaQuery {
+            season: 1,
+            episode: 1,
+            title,
+            release_year,
+            country,
+            expected_title,
+        }
     }
 }
 
@@ -144,50 +292,63 @@ pub async fn build_media_streams(
     stremio_id: &str,
     is_series: bool,
 ) -> StreamResponse {
-    let (season, episode, title, release_year, expected_title) =
-        resolve_media_query(state, stremio_id, is_series).await;
+    let resolved = resolve_media_query(state, stremio_id, is_series).await;
     let base_id = base_imdb_id(stremio_id).to_string();
 
-    let movie_ctx = (!is_series)
-        .then(|| {
-            title.as_ref().map(|t| MovieMatchContext {
-                title: t.clone(),
-                year: release_year,
+    let match_ctx = resolved.title.as_ref().map(|title| {
+        if is_series {
+            MediaMatchContext::Series {
+                title: title.clone(),
+                year: resolved.release_year,
+                countries: parse_country_codes(resolved.country.as_deref()),
                 imdb_id: base_id,
-            })
-        })
-        .flatten();
+                season: resolved.season,
+                episode: resolved.episode,
+            }
+        } else {
+            MediaMatchContext::Movie {
+                title: title.clone(),
+                year: resolved.release_year,
+                imdb_id: base_id,
+            }
+        }
+    });
 
-    let fetch_plans = match (is_series, title) {
+    let fetch_plans = match (is_series, resolved.title) {
         (true, Some(query)) => vec![
             TorznabParams::SeriesEpisode {
                 query: query.clone(),
-                season,
-                episode,
+                season: resolved.season,
+                episode: resolved.episode,
             },
-            TorznabParams::SeriesSeason { query, season },
+            TorznabParams::SeriesSeason {
+                query,
+                season: resolved.season,
+            },
         ],
         (false, Some(query)) => vec![TorznabParams::Movie {
             query,
-            year: release_year,
+            year: resolved.release_year,
         }],
         (_, None) => vec![],
     };
 
-    let filter_fn: Option<FilterFn> = is_series
-        .then(|| Arc::new(move |t: &str| is_definitely_wrong_episode(t, season, episode)) as _);
+    let filter_fn: Option<FilterFn> = is_series.then(|| {
+        let (season, episode) = (resolved.season, resolved.episode);
+        Arc::new(move |t: &str| is_definitely_wrong_episode(t, season, episode)) as _
+    });
 
     build_stream_response(
         state,
         api_key,
         stremio_id,
         is_series,
-        season,
-        episode,
+        resolved.season,
+        resolved.episode,
         fetch_plans,
         filter_fn,
-        movie_ctx,
-        &expected_title,
+        match_ctx,
+        &resolved.expected_title,
     )
     .await
 }
@@ -202,13 +363,13 @@ pub async fn build_stream_response(
     episode: u32,
     fetch_plans: Vec<TorznabParams>,
     filter_fn: Option<FilterFn>,
-    movie_ctx: Option<MovieMatchContext>,
+    match_ctx: Option<MediaMatchContext>,
     expected_title: &str,
 ) -> StreamResponse {
     let mut stream_items = Vec::new();
     let base_id = base_imdb_id(stremio_id);
     let (results, tagged_torrents) = tokio::join!(
-        fetch_matched_jackett_results(state, &fetch_plans, &filter_fn, movie_ctx.as_ref()),
+        fetch_matched_jackett_results(state, &fetch_plans, &filter_fn, match_ctx.as_ref()),
         state.qbit.get_torrents_by_tag(base_id),
     );
     let downloaded_hashes: HashSet<String> = tagged_torrents
@@ -345,9 +506,13 @@ pub async fn build_stream_response(
 
 pub async fn get_series_params(state: &AppState, stremio_id: &str) -> (bool, u32, u32, String) {
     let is_series = stremio_id.contains(':');
-    let (season, episode, _, _, expected_title) =
-        resolve_media_query(state, stremio_id, is_series).await;
-    (is_series, season, episode, expected_title)
+    let resolved = resolve_media_query(state, stremio_id, is_series).await;
+    (
+        is_series,
+        resolved.season,
+        resolved.episode,
+        resolved.expected_title,
+    )
 }
 
 #[cfg(test)]
@@ -960,5 +1125,438 @@ mod tests {
             resp.streams[0].name.as_deref(),
             Some("Qbit - TrackerFallback")
         );
+    }
+
+    #[tokio::test]
+    async fn series_search_disambiguates_the_office_uk_from_us_with_fallback() {
+        use crate::db::MediaMetadata;
+        use std::sync::Mutex;
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v2.0/indexers/all/results/torznab/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        let q = params.get("q").cloned().unwrap_or_default();
+                        seen_clone.lock().unwrap().push(q.clone());
+                        if q.contains("UK") {
+                            if q.contains("S01E01") {
+                                r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                    <item>
+                                        <title>The.Office.UK.S01E01.1080p.WEB-DL</title>
+                                        <size>1200000000</size>
+                                        <category>5040</category>
+                                        <jackettindexer>TrackerUK</jackettindexer>
+                                        <torznab:attr name="seeders" value="40"/>
+                                        <torznab:attr name="infohash" value="aaaaaaaa11111111111111111111111111111111"/>
+                                        <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaaaaaa11111111111111111111111111111111"/>
+                                    </item>
+                                </channel></rss>"#
+                            } else {
+                                r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                    <item>
+                                        <title>The.Office.UK.S01.COMPLETE.1080p.BluRay</title>
+                                        <size>8000000000</size>
+                                        <category>5040</category>
+                                        <jackettindexer>TrackerUKPack</jackettindexer>
+                                        <torznab:attr name="seeders" value="25"/>
+                                        <torznab:attr name="infohash" value="bbbbbbbb22222222222222222222222222222222"/>
+                                        <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:bbbbbbbb22222222222222222222222222222222"/>
+                                    </item>
+                                </channel></rss>"#
+                            }
+                        } else if q.contains("S01E01") {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>The.Office.US.S01E01.1080p.WEB-DL</title>
+                                    <size>1500000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerUS</jackettindexer>
+                                    <torznab:attr name="seeders" value="9000"/>
+                                    <torznab:attr name="infohash" value="1111111111111111111111111111111111111111"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:1111111111111111111111111111111111111111"/>
+                                </item>
+                                <item>
+                                    <title>Office.Space.S01E01.1080p</title>
+                                    <size>1500000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerJunk</jackettindexer>
+                                    <torznab:attr name="seeders" value="4000"/>
+                                    <torznab:attr name="infohash" value="2222222222222222222222222222222222222222"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:2222222222222222222222222222222222222222"/>
+                                </item>
+                                <item>
+                                    <title>The.Office.S01E01.1080p.BluRay</title>
+                                    <size>1500000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerBare</jackettindexer>
+                                    <torznab:attr name="seeders" value="500"/>
+                                    <torznab:attr name="infohash" value="3333333333333333333333333333333333333333"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:3333333333333333333333333333333333333333"/>
+                                </item>
+                            </channel></rss>"#
+                        } else {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>The.Office.US.S01.COMPLETE.1080p</title>
+                                    <size>9000000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerUSPack</jackettindexer>
+                                    <torznab:attr name="seeders" value="7000"/>
+                                    <torznab:attr name="infohash" value="4444444444444444444444444444444444444444"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:4444444444444444444444444444444444444444"/>
+                                </item>
+                            </channel></rss>"#
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/auth/login",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::SET_COOKIE, "SID=mock-sid; Path=/")],
+                        "Ok.",
+                    )
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+
+        let config = Config {
+            port: 3000,
+            public_url: "http://localhost:3000".to_string(),
+            jackett_url: base_url.clone(),
+            jackett_api_key: "key".to_string(),
+            qbittorrent_url: base_url,
+            qbittorrent_username: "admin".to_string(),
+            qbittorrent_password: "admin".to_string(),
+            download_path: "/tmp".to_string(),
+            retention_days: 0,
+        };
+        let db = Arc::new(DbClient::new(":memory:"));
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt0290978".to_string(),
+            media_type: "series".to_string(),
+            name: "The Office".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2001–2003".to_string()),
+            imdb_rating: None,
+            country: Some("United Kingdom".to_string()),
+        })
+        .unwrap();
+
+        let state = AppState {
+            config: Arc::new(config.clone()),
+            qbit: Arc::new(QbitClient::new(config)),
+            http_client: reqwest::Client::new(),
+            db,
+            admin_session_token: "tok".to_string(),
+            triggered_torrents: Arc::new(RwLock::new(HashSet::new())),
+            resolved_trigger_hashes: Arc::new(RwLock::new(HashMap::new())),
+            placeholder_bank: None,
+            live_sessions: Arc::new(LiveSessionStore::default()),
+        };
+
+        let resp = build_media_streams(&state, "userkey", "tt0290978:1:1", true).await;
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 4);
+        let mut pass1 = queries[..2].to_vec();
+        pass1.sort();
+        assert_eq!(
+            pass1,
+            vec![
+                "The Office S01".to_string(),
+                "The Office S01E01".to_string()
+            ]
+        );
+        let mut pass2 = queries[2..].to_vec();
+        pass2.sort();
+        assert_eq!(
+            pass2,
+            vec![
+                "The Office UK S01".to_string(),
+                "The Office UK S01E01".to_string()
+            ]
+        );
+
+        assert_eq!(resp.streams.len(), 3);
+        // Exact UK matches sort ahead of the higher-seeder bare release
+        assert_eq!(resp.streams[0].name.as_deref(), Some("Qbit - TrackerUK"));
+        assert_eq!(
+            resp.streams[1].name.as_deref(),
+            Some("Qbit - TrackerUKPack")
+        );
+        assert_eq!(resp.streams[2].name.as_deref(), Some("Qbit - TrackerBare"));
+    }
+
+    #[tokio::test]
+    async fn series_search_disambiguates_same_country_reboot_by_year() {
+        use crate::db::MediaMetadata;
+        use std::sync::Mutex;
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v2.0/indexers/all/results/torznab/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        let q = params.get("q").cloned().unwrap_or_default();
+                        seen_clone.lock().unwrap().push(q.clone());
+                        if q.contains("2005") && q.contains("S01E01") {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>Doctor.Who.2005.S01E01.1080p.BluRay</title>
+                                    <size>2000000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>Tracker2005</jackettindexer>
+                                    <torznab:attr name="seeders" value="80"/>
+                                    <torznab:attr name="infohash" value="aaaa2005aaaa2005aaaa2005aaaa2005aaaa2005"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:aaaa2005aaaa2005aaaa2005aaaa2005aaaa2005"/>
+                                </item>
+                            </channel></rss>"#
+                        } else if !q.contains("2005") && q.contains("S01E01") {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>Doctor.Who.1963.S01E01.720p.WEB-DL</title>
+                                    <size>1000000000</size>
+                                    <category>5030</category>
+                                    <jackettindexer>Tracker1963</jackettindexer>
+                                    <torznab:attr name="seeders" value="300"/>
+                                    <torznab:attr name="infohash" value="bbbb1963bbbb1963bbbb1963bbbb1963bbbb1963"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:bbbb1963bbbb1963bbbb1963bbbb1963bbbb1963"/>
+                                </item>
+                            </channel></rss>"#
+                        } else {
+                            "<rss><channel></channel></rss>"
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/auth/login",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::SET_COOKIE, "SID=mock-sid; Path=/")],
+                        "Ok.",
+                    )
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+
+        let config = Config {
+            port: 3000,
+            public_url: "http://localhost:3000".to_string(),
+            jackett_url: base_url.clone(),
+            jackett_api_key: "key".to_string(),
+            qbittorrent_url: base_url,
+            qbittorrent_username: "admin".to_string(),
+            qbittorrent_password: "admin".to_string(),
+            download_path: "/tmp".to_string(),
+            retention_days: 0,
+        };
+        let db = Arc::new(DbClient::new(":memory:"));
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt0436992".to_string(),
+            media_type: "series".to_string(),
+            name: "Doctor Who".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2005–2022".to_string()),
+            imdb_rating: None,
+            country: Some("United Kingdom".to_string()),
+        })
+        .unwrap();
+
+        let state = AppState {
+            config: Arc::new(config.clone()),
+            qbit: Arc::new(QbitClient::new(config)),
+            http_client: reqwest::Client::new(),
+            db,
+            admin_session_token: "tok".to_string(),
+            triggered_torrents: Arc::new(RwLock::new(HashSet::new())),
+            resolved_trigger_hashes: Arc::new(RwLock::new(HashMap::new())),
+            placeholder_bank: None,
+            live_sessions: Arc::new(LiveSessionStore::default()),
+        };
+
+        let resp = build_media_streams(&state, "userkey", "tt0436992:1:1", true).await;
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 4);
+        let mut pass1 = queries[..2].to_vec();
+        pass1.sort();
+        assert_eq!(
+            pass1,
+            vec![
+                "Doctor Who S01".to_string(),
+                "Doctor Who S01E01".to_string()
+            ]
+        );
+        let mut pass2 = queries[2..].to_vec();
+        pass2.sort();
+        assert_eq!(
+            pass2,
+            vec![
+                "Doctor Who 2005 S01".to_string(),
+                "Doctor Who 2005 S01E01".to_string()
+            ]
+        );
+
+        assert_eq!(resp.streams.len(), 1);
+        assert_eq!(resp.streams[0].name.as_deref(), Some("Qbit - Tracker2005"));
+    }
+
+    #[tokio::test]
+    async fn series_search_does_not_fire_fallback_for_unambiguous_show() {
+        use crate::db::MediaMetadata;
+        use std::sync::Mutex;
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_queries.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/v2.0/indexers/all/results/torznab/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        let q = params.get("q").cloned().unwrap_or_default();
+                        seen_clone.lock().unwrap().push(q.clone());
+                        if q.contains("S01E02") {
+                            r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+                                <item>
+                                    <title>Bad.Breaking.S01E02.1080p.WEB-DL</title>
+                                    <size>1500000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerWrongShow</jackettindexer>
+                                    <torznab:attr name="seeders" value="999"/>
+                                    <torznab:attr name="infohash" value="1111000011110000111100001111000011110000"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:1111000011110000111100001111000011110000"/>
+                                </item>
+                                <item>
+                                    <title>Breaking.Bad.S01E02.1080p.BluRay</title>
+                                    <size>2000000000</size>
+                                    <category>5040</category>
+                                    <jackettindexer>TrackerValid</jackettindexer>
+                                    <torznab:attr name="seeders" value="120"/>
+                                    <torznab:attr name="infohash" value="2222000022220000222200002222000022220000"/>
+                                    <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:2222000022220000222200002222000022220000"/>
+                                </item>
+                            </channel></rss>"#
+                        } else {
+                            "<rss><channel></channel></rss>"
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/auth/login",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::SET_COOKIE, "SID=mock-sid; Path=/")],
+                        "Ok.",
+                    )
+                }),
+            )
+            .route(
+                "/api/v2/torrents/info",
+                get(|| async { axum::Json(Vec::<serde_json::Value>::new()) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{}", addr);
+
+        let config = Config {
+            port: 3000,
+            public_url: "http://localhost:3000".to_string(),
+            jackett_url: base_url.clone(),
+            jackett_api_key: "key".to_string(),
+            qbittorrent_url: base_url,
+            qbittorrent_username: "admin".to_string(),
+            qbittorrent_password: "admin".to_string(),
+            download_path: "/tmp".to_string(),
+            retention_days: 0,
+        };
+        let db = Arc::new(DbClient::new(":memory:"));
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt0903747".to_string(),
+            media_type: "series".to_string(),
+            name: "Breaking Bad".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2008–2013".to_string()),
+            imdb_rating: None,
+            country: Some("United States".to_string()),
+        })
+        .unwrap();
+
+        let state = AppState {
+            config: Arc::new(config.clone()),
+            qbit: Arc::new(QbitClient::new(config)),
+            http_client: reqwest::Client::new(),
+            db,
+            admin_session_token: "tok".to_string(),
+            triggered_torrents: Arc::new(RwLock::new(HashSet::new())),
+            resolved_trigger_hashes: Arc::new(RwLock::new(HashMap::new())),
+            placeholder_bank: None,
+            live_sessions: Arc::new(LiveSessionStore::default()),
+        };
+
+        let resp = build_media_streams(&state, "userkey", "tt0903747:1:2", true).await;
+
+        let mut queries = seen_queries.lock().unwrap().clone();
+        queries.sort();
+        assert_eq!(
+            queries,
+            vec![
+                "Breaking Bad S01".to_string(),
+                "Breaking Bad S01E02".to_string(),
+            ]
+        );
+
+        assert_eq!(resp.streams.len(), 1);
+        assert_eq!(resp.streams[0].name.as_deref(), Some("Qbit - TrackerValid"));
     }
 }

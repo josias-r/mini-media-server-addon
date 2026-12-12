@@ -654,7 +654,6 @@ pub fn parse_movie_release(raw: &str) -> ParsedMovieRelease {
 
 /// Maps Cinemeta `country` metadata (e.g. `"United Kingdom, United States"`) into
 /// deduplicated 2-letter lowercase scene country codes in listed order.
-#[allow(dead_code)]
 pub fn parse_country_codes(country: Option<&str>) -> Vec<&'static str> {
     let Some(raw) = country else {
         return Vec::new();
@@ -703,7 +702,6 @@ pub fn parse_country_codes(country: Option<&str>) -> Vec<&'static str> {
 
 /// Parses a trailing scene country tag from a series release title, avoiding collisions with
 /// common English words (`in`, `no`, `be`, `it`, `at`, `can`, `gb`) and mixed-case `Us`.
-#[allow(dead_code)]
 pub(crate) fn parse_release_country_token(raw_tok: &str, bracketed: bool) -> Option<&'static str> {
     if raw_tok.eq_ignore_ascii_case("us") {
         return (bracketed || raw_tok == "US" || raw_tok == "us").then_some("us");
@@ -735,35 +733,28 @@ pub(crate) fn parse_release_country_token(raw_tok: &str, bracketed: bool) -> Opt
     }
 }
 
-#[allow(dead_code)]
 static SERIES_SXX_EXX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s._\-\(\[])S\d{1,2}[.\s_-]*E\d{1,3}(?:(?:-?E|-)\d{1,3})?(?:V\d+)?(?:$|[\s._\-\)\]])").unwrap()
 });
-#[allow(dead_code)]
 static SERIES_SXX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s._\-\(\[])S(?:0[1-9]|[1-9]\d)(?:(?:-?S?)\d{2})?(?:$|[\s._\-\)\]])")
         .unwrap()
 });
-#[allow(dead_code)]
 static SERIES_SEASON_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s._\-\(\[])SEASONS?[.\s_-]+\d{1,2}(?:$|[\s._\-\)\]])").unwrap()
 });
-#[allow(dead_code)]
 static SERIES_AX_B_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s._\-\(\[])(\d{1,2})X\d{1,3}(?:-\d{1,3})?(?:$|[\s._\-\)\]])").unwrap()
 });
-#[allow(dead_code)]
 static SERIES_EP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[\s._\-\(\[])(?:EP|EPISODE|E)[.\s_-]*\d{1,3}(?:(?:-?E|-)\d{1,3})?(?:V\d+)?(?:$|[\s._\-\)\]])").unwrap()
 });
-#[allow(dead_code)]
 static SERIES_DASH_EP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|\s)-\s+\d{1,3}(?:-\d{1,3})?(?:V\d+)?(?:\s|\[|\(|$|_|\.)").unwrap()
 });
 
 /// Extracts the show title prefix before season/episode or video quality markers while
 /// preserving trailing `(US)` / `(UK)` / `(2005)` qualifiers for downstream disambiguation.
-#[allow(dead_code)]
 pub fn extract_series_title_prefix(raw: &str) -> String {
     let stripped = strip_video_extension(strip_leading_brackets(raw.trim()));
 

@@ -499,21 +499,18 @@ pub fn match_movie_release(
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SeriesMatchRank {
     Exact = 0,
     Unqualified = 1,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesEditionConflict {
     Country,
     Year,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesMatchOutcome {
     Matched(SeriesMatchRank),
@@ -521,7 +518,6 @@ pub enum SeriesMatchOutcome {
     Rejected,
 }
 
-#[allow(dead_code)]
 fn is_series_pack_word(word: &str) -> bool {
     matches!(
         word,
@@ -536,7 +532,6 @@ fn is_series_pack_word(word: &str) -> bool {
     )
 }
 
-#[allow(dead_code)]
 fn token_is_in_brackets(s: &str, tok_start: usize, tok_end: usize) -> bool {
     let before_open = tok_start > 0 && matches!(s.as_bytes()[tok_start - 1], b'(' | b'[');
     let after_close = tok_end < s.len() && matches!(s.as_bytes()[tok_end], b')' | b']');
@@ -558,7 +553,7 @@ fn token_is_in_brackets(s: &str, tok_start: usize, tok_end: usize) -> bool {
 }
 
 /// Validates and ranks a candidate series release against expected Cinemeta metadata.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn match_series_release(
     release_title: &str,
     release_imdb_id: Option<&str>,
