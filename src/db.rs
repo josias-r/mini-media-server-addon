@@ -26,6 +26,7 @@ pub struct MediaMetadata {
     pub description: Option<String>,
     pub release_info: Option<String>,
     pub imdb_rating: Option<String>,
+    pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,10 +145,18 @@ impl DbClient {
                 description TEXT,
                 release_info TEXT,
                 imdb_rating TEXT,
+                country TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
             [],
         )?;
+        if conn
+            .execute("ALTER TABLE media_metadata ADD COLUMN country TEXT", [])
+            .is_ok()
+        {
+            // Invalidate legacy cached series rows so Cinemeta repopulates `country`.
+            let _ = conn.execute("DELETE FROM media_metadata WHERE media_type = 'series'", []);
+        }
 
         Ok(())
     }
@@ -380,7 +389,7 @@ impl DbClient {
         let imdb_id = imdb_id.trim().to_lowercase();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT imdb_id, media_type, name, poster, background, logo, description, release_info, imdb_rating
+            "SELECT imdb_id, media_type, name, poster, background, logo, description, release_info, imdb_rating, country
              FROM media_metadata
              WHERE imdb_id = ?",
         )?;
@@ -395,6 +404,7 @@ impl DbClient {
                 description: row.get(6)?,
                 release_info: row.get(7)?,
                 imdb_rating: row.get(8)?,
+                country: row.get(9)?,
             })
         })
         .optional()
@@ -405,9 +415,9 @@ impl DbClient {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO media_metadata (
-                imdb_id, media_type, name, poster, background, logo, description, release_info, imdb_rating, updated_at
+                imdb_id, media_type, name, poster, background, logo, description, release_info, imdb_rating, country, updated_at
              )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
              ON CONFLICT(imdb_id)
              DO UPDATE SET
                 media_type = excluded.media_type,
@@ -418,6 +428,7 @@ impl DbClient {
                 description = excluded.description,
                 release_info = excluded.release_info,
                 imdb_rating = excluded.imdb_rating,
+                country = excluded.country,
                 updated_at = CURRENT_TIMESTAMP",
             params![
                 imdb_id,
@@ -428,7 +439,8 @@ impl DbClient {
                 meta.logo,
                 meta.description,
                 meta.release_info,
-                meta.imdb_rating
+                meta.imdb_rating,
+                meta.country
             ],
         )?;
         Ok(())
@@ -666,6 +678,7 @@ mod tests {
             description: Some("A thief steals corporate secrets.".to_string()),
             release_info: Some("2010".to_string()),
             imdb_rating: Some("8.8".to_string()),
+            country: Some("United States, United Kingdom".to_string()),
         };
 
         db.upsert_media_metadata(&meta).unwrap();
@@ -673,6 +686,10 @@ mod tests {
         assert_eq!(loaded.imdb_id, "tt1375666");
         assert_eq!(loaded.name, "Inception");
         assert_eq!(loaded.imdb_rating.as_deref(), Some("8.8"));
+        assert_eq!(
+            loaded.country.as_deref(),
+            Some("United States, United Kingdom")
+        );
 
         let updated = MediaMetadata {
             name: "Inception (2010)".to_string(),
@@ -681,5 +698,66 @@ mod tests {
         db.upsert_media_metadata(&updated).unwrap();
         let reloaded = db.get_media_metadata("tt1375666").unwrap().unwrap();
         assert_eq!(reloaded.name, "Inception (2010)");
+    }
+
+    #[test]
+    fn init_db_migrates_legacy_media_metadata_and_invalidates_cached_series() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE media_metadata (
+                imdb_id TEXT PRIMARY KEY,
+                media_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                poster TEXT,
+                background TEXT,
+                logo TEXT,
+                description TEXT,
+                release_info TEXT,
+                imdb_rating TEXT,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_metadata (imdb_id, media_type, name, release_info)
+             VALUES ('tt3783958', 'movie', 'La La Land', '2016')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_metadata (imdb_id, media_type, name, release_info)
+             VALUES ('tt0290978', 'series', 'The Office', '2001-2003')",
+            [],
+        )
+        .unwrap();
+
+        let db = DbClient {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_db().unwrap();
+
+        let movie = db.get_media_metadata("tt3783958").unwrap().unwrap();
+        assert_eq!(movie.name, "La La Land");
+        assert_eq!(movie.country, None);
+        assert!(db.get_media_metadata("tt0290978").unwrap().is_none());
+
+        // Subsequent init_db runs must not clear newly populated series rows.
+        db.upsert_media_metadata(&MediaMetadata {
+            imdb_id: "tt0290978".to_string(),
+            media_type: "series".to_string(),
+            name: "The Office".to_string(),
+            poster: None,
+            background: None,
+            logo: None,
+            description: None,
+            release_info: Some("2001-2003".to_string()),
+            imdb_rating: None,
+            country: Some("United Kingdom".to_string()),
+        })
+        .unwrap();
+        db.init_db().unwrap();
+        let series = db.get_media_metadata("tt0290978").unwrap().unwrap();
+        assert_eq!(series.country.as_deref(), Some("United Kingdom"));
     }
 }

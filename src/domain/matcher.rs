@@ -1,7 +1,8 @@
 use super::parser::{
-    clean_movie_title, is_definitely_not_full_season, is_definitely_wrong_episode,
-    is_non_video_release, is_unambiguous_series_release, is_video_file, normalize_imdb_id,
-    parse_file_episode, parse_movie_release, title_words,
+    clean_movie_title, extract_series_title_prefix, is_definitely_not_full_season,
+    is_definitely_wrong_episode, is_non_video_release, is_unambiguous_series_release,
+    is_video_file, max_release_year, normalize_imdb_id, parse_file_episode, parse_movie_release,
+    parse_release_country_token, parse_year_token, split_tokens_with_offsets, title_words,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -495,6 +496,187 @@ pub fn match_movie_release(
             _ => None,
         },
         (Some(_), None) | (None, _) => Some(MovieMatchRank::TitleOnly),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SeriesMatchRank {
+    Exact = 0,
+    Unqualified = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesEditionConflict {
+    Country,
+    Year,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesMatchOutcome {
+    Matched(SeriesMatchRank),
+    WrongEdition(SeriesEditionConflict),
+    Rejected,
+}
+
+fn is_series_pack_word(word: &str) -> bool {
+    matches!(
+        word,
+        "series"
+            | "season"
+            | "seasons"
+            | "full"
+            | "pack"
+            | "collection"
+            | "uncensored"
+            | "miniseries"
+    )
+}
+
+fn token_is_in_brackets(s: &str, tok_start: usize, tok_end: usize) -> bool {
+    let before_open = tok_start > 0 && matches!(s.as_bytes()[tok_start - 1], b'(' | b'[');
+    let after_close = tok_end < s.len() && matches!(s.as_bytes()[tok_end], b')' | b']');
+    if before_open && after_close {
+        return true;
+    }
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for b in s[..tok_start].bytes() {
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    paren_depth > 0 || bracket_depth > 0
+}
+
+/// Validates and ranks a candidate series release against expected Cinemeta metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn match_series_release(
+    release_title: &str,
+    release_imdb_id: Option<&str>,
+    release_categories: &[u32],
+    expected_title: &str,
+    expected_year: Option<u32>,
+    expected_countries: &[&str],
+    expected_imdb_id: &str,
+    is_season_pack_query: bool,
+    season: u32,
+    episode: u32,
+) -> SeriesMatchOutcome {
+    if !release_categories.is_empty() {
+        let has_series_or_other_cat = release_categories
+            .iter()
+            .any(|&cat| (5000..=5999).contains(&cat) || (8000..=8999).contains(&cat));
+        if !has_series_or_other_cat {
+            return SeriesMatchOutcome::Rejected;
+        }
+    }
+
+    if is_non_video_release(release_title, expected_title) {
+        return SeriesMatchOutcome::Rejected;
+    }
+
+    if is_season_pack_query {
+        if is_definitely_not_full_season(release_title, season) {
+            return SeriesMatchOutcome::Rejected;
+        }
+    } else if is_definitely_wrong_episode(release_title, season, episode) {
+        return SeriesMatchOutcome::Rejected;
+    }
+
+    // Trackers sometimes tag individual episodes with episode-level IMDb IDs, so only treat
+    // an exact series IMDb match as a positive signal and never reject on IMDb mismatch.
+    if let (Some(got_imdb), Some(want_imdb)) = (
+        release_imdb_id.and_then(normalize_imdb_id),
+        normalize_imdb_id(expected_imdb_id),
+    ) && got_imdb == want_imdb
+    {
+        return SeriesMatchOutcome::Matched(SeriesMatchRank::Exact);
+    }
+
+    let prefix = extract_series_title_prefix(release_title);
+    if prefix.is_empty() {
+        return SeriesMatchOutcome::Rejected;
+    }
+
+    let expected_words = title_words(expected_title);
+    let expected_word_set: HashSet<&str> = expected_words.iter().map(String::as_str).collect();
+    let max_year = max_release_year();
+
+    let mut matched_qualifiers: Option<(Option<&'static str>, Option<u32>)> = None;
+
+    for segment in split_title_segments(&prefix) {
+        if titles_match(segment, expected_title) {
+            matched_qualifiers = Some((None, None));
+            break;
+        }
+
+        let tokens = split_tokens_with_offsets(segment, true);
+        let mut end_idx = tokens.len();
+        let mut country: Option<&'static str> = None;
+        let mut year: Option<u32> = None;
+
+        while end_idx > 1 {
+            let (tok_start, tok_end, raw_tok) = tokens[end_idx - 1];
+            let bracketed = token_is_in_brackets(segment, tok_start, tok_end);
+            let lower = raw_tok.to_ascii_lowercase();
+
+            if let Some(y) = parse_year_token(raw_tok, max_year)
+                && (year.is_none() || year.is_some_and(|later| y < later))
+            {
+                year = Some(y);
+                end_idx -= 1;
+            } else if country.is_none()
+                && !expected_word_set.contains(lower.as_str())
+                && let Some(cc) = parse_release_country_token(raw_tok, bracketed)
+            {
+                country = Some(cc);
+                end_idx -= 1;
+            } else if (is_edition_or_release_word(&lower) || is_series_pack_word(&lower))
+                && !expected_word_set.contains(lower.as_str())
+            {
+                end_idx -= 1;
+            } else {
+                break;
+            }
+
+            if titles_match(&segment[..tokens[end_idx - 1].1], expected_title) {
+                matched_qualifiers = Some((country, year));
+                break;
+            }
+        }
+
+        if matched_qualifiers.is_some() {
+            break;
+        }
+    }
+
+    let Some((country, year)) = matched_qualifiers else {
+        return SeriesMatchOutcome::Rejected;
+    };
+
+    if let Some(cc) = country
+        && !expected_countries.is_empty()
+        && !expected_countries.contains(&cc)
+    {
+        return SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country);
+    }
+
+    if let (Some(got), Some(exp)) = (year, expected_year)
+        && exp.abs_diff(got) > 1
+    {
+        return SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year);
+    }
+
+    let country_exact = country.is_some() && expected_countries.len() == 1;
+    let year_exact = year.is_some() && expected_year.is_some();
+    if country_exact || year_exact {
+        SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+    } else {
+        SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
     }
 }
 
@@ -1372,6 +1554,362 @@ mod tests {
         assert_eq!(
             matches("Paddington in Peru", 2024, "tt5822536"),
             vec![None, None, Some(MovieMatchRank::Exact), None]
+        );
+    }
+
+    #[test]
+    fn matches_series_editions_by_country_and_year_and_rejects_unrelated_shows() {
+        let office_uk = |title: &str, pack: bool| {
+            match_series_release(
+                title,
+                None,
+                &[5030],
+                "The Office",
+                Some(2001),
+                &["uk"],
+                "tt0290978",
+                pack,
+                1,
+                1,
+            )
+        };
+        let office_us = |title: &str, pack: bool| {
+            match_series_release(
+                title,
+                None,
+                &[5040],
+                "The Office",
+                Some(2005),
+                &["us"],
+                "tt0386676",
+                pack,
+                1,
+                1,
+            )
+        };
+        let office_au = |title: &str, pack: bool| {
+            match_series_release(
+                title,
+                None,
+                &[5040],
+                "The Office",
+                Some(2024),
+                &["au"],
+                "tt29285499",
+                pack,
+                1,
+                1,
+            )
+        };
+
+        // Explicit UK / year matches boost to Exact for The Office (UK)
+        assert_eq!(
+            office_uk("The.Office.UK.S01E01.1080p.WEB-DL", false),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            office_uk("The Office (UK) S01.COMPLETE.1080p", true),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            office_uk("The.Office.2001-2003.Complete.Series.1080p", true),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            office_uk("The.Office.S01E01.1080p.BluRay", false),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
+        );
+
+        // Competing US / AU editions report WrongEdition
+        assert_eq!(
+            office_uk("The.Office.US.S01E01.1080p.WEB-DL", false),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country)
+        );
+        assert_eq!(
+            office_uk("The Office (US) S01.COMPLETE.1080p", true),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country)
+        );
+        assert_eq!(
+            office_uk("The.Office.2005.S01E01.720p.HDTV", false),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year)
+        );
+        assert_eq!(
+            office_uk("The.Office.2005-2013.Complete.Series.1080p", true),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year)
+        );
+        assert_eq!(
+            office_uk("The.Office.Australia.S01E01.1080p.AMZN.WEB-DL", false),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country)
+        );
+
+        // Reverse direction for US and AU editions
+        assert_eq!(
+            office_us("The.Office.US.S01E01.1080p.WEB-DL", false),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            office_us("The.Office.UK.S01E01.1080p", false),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country)
+        );
+        assert_eq!(
+            office_au("The.Office.Australia.S01E01.1080p.WEB-DL", false),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+
+        // Wrong category / non-video / unrelated show are Rejected
+        assert_eq!(
+            match_series_release(
+                "The.Office.UK.S01E01.1080p",
+                None,
+                &[2040],
+                "The Office",
+                Some(2001),
+                &["uk"],
+                "tt0290978",
+                false,
+                1,
+                1
+            ),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            office_uk("The.Office.UK.S01E01.OST.MP3", false),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            office_uk("The.Office.UK.S01E01.Trailer.1080p", false),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            office_uk("Office.Space.S01E01.1080p", false),
+            SeriesMatchOutcome::Rejected
+        );
+
+        // Ghosts co-production ("United Kingdom, United States", 2021) vs Ghosts UK (2019)
+        let ghosts_us = |title: &str| {
+            match_series_release(
+                title,
+                None,
+                &[5040],
+                "Ghosts",
+                Some(2021),
+                &["uk", "us"],
+                "tt11379026",
+                false,
+                1,
+                1,
+            )
+        };
+        assert_eq!(
+            ghosts_us("Ghosts.US.S01E01.1080p"),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
+        );
+        assert_eq!(
+            ghosts_us("Ghosts.2021.S01E01.1080p"),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            ghosts_us("Ghosts.UK.2019.S01E01.1080p"),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year)
+        );
+        assert_eq!(
+            match_series_release(
+                "Ghosts.US.S01E01.1080p",
+                None,
+                &[5040],
+                "Ghosts",
+                Some(2019),
+                &["uk"],
+                "tt8594324",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Country)
+        );
+
+        // Doctor Who same-country reboot disambiguated by year
+        let dw_2005 = |title: &str| {
+            match_series_release(
+                title,
+                None,
+                &[5040],
+                "Doctor Who",
+                Some(2005),
+                &["uk"],
+                "tt0436992",
+                false,
+                1,
+                1,
+            )
+        };
+        assert_eq!(
+            dw_2005("Doctor.Who.2005.S01E01.1080p"),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            dw_2005("Doctor.Who.1963.S01E01.720p"),
+            SeriesMatchOutcome::WrongEdition(SeriesEditionConflict::Year)
+        );
+
+        // Short titles & mixed-case `Us` guard
+        assert_eq!(
+            match_series_release(
+                "Dark.Matter.S01E01.1080p",
+                None,
+                &[5040],
+                "Dark",
+                Some(2017),
+                &["de"],
+                "tt5753856",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            match_series_release(
+                "Between.Us.S01E01.1080p",
+                None,
+                &[5040],
+                "Between",
+                Some(2015),
+                &["ca"],
+                "tt4135218",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            match_series_release(
+                "The.Last.of.Us.S01E01.1080p",
+                None,
+                &[5040],
+                "The Last of Us",
+                Some(2023),
+                &["us"],
+                "tt3581920",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
+        );
+        assert_eq!(
+            match_series_release(
+                "The.Last.of.Us.2023.S01E01.1080p",
+                None,
+                &[5040],
+                "The Last of Us",
+                Some(2023),
+                &["us"],
+                "tt3581920",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+
+        // Positive IMDb match boosts to Exact; episode-level IMDb mismatch never rejects
+        assert_eq!(
+            match_series_release(
+                "The.Office.S01E01.1080p",
+                Some("tt0290978"),
+                &[5040],
+                "The Office",
+                Some(2001),
+                &["uk"],
+                "tt0290978",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+        assert_eq!(
+            match_series_release(
+                "The.Office.UK.S01E01.1080p",
+                Some("tt0664516"),
+                &[5040],
+                "The Office",
+                Some(2001),
+                &["uk"],
+                "tt0290978",
+                false,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
+        );
+
+        // Anime fansub naming & season-pack filtering
+        assert_eq!(
+            match_series_release(
+                "[SubsPlease] Bocchi the Rock! - 02 (1080p) [ABCD].mkv",
+                None,
+                &[5070],
+                "Bocchi the Rock!",
+                Some(2022),
+                &["jp"],
+                "tt21849980",
+                false,
+                1,
+                2,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
+        );
+        assert_eq!(
+            office_us("Show.S01E02.1080p", true),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            match_series_release(
+                "Show.S01E02.1080p",
+                None,
+                &[5040],
+                "Show",
+                None,
+                &["us"],
+                "tt0000010",
+                true,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Rejected
+        );
+        assert_eq!(
+            match_series_release(
+                "Show.S01.COMPLETE.1080p",
+                None,
+                &[5040],
+                "Show",
+                None,
+                &["us"],
+                "tt0000010",
+                true,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Unqualified)
+        );
+        assert_eq!(
+            match_series_release(
+                "Show.US.Complete.Series.1080p",
+                None,
+                &[5040],
+                "Show",
+                None,
+                &["us"],
+                "tt0000010",
+                true,
+                1,
+                1,
+            ),
+            SeriesMatchOutcome::Matched(SeriesMatchRank::Exact)
         );
     }
 }

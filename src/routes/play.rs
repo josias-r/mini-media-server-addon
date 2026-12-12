@@ -507,6 +507,7 @@ mod tests {
             description: None,
             release_info: None,
             imdb_rating: None,
+            country: None,
         });
         let qbit = Arc::new(QbitClient::new(config.clone()));
         let state = AppState {
